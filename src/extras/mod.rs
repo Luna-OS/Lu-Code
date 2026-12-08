@@ -6,11 +6,16 @@
 //! * **Eigene Anweisungen** – `GET/PUT /instructions` (je Benutzer) und
 //!   `GET/PUT /projects/<id>/instructions` (je Projekt). [`instructions_hint`] hängt sie bei jedem
 //!   Lauf an den Systemhinweis.
+//! * **Eigene MCP-Server** – `GET/PUT /mcp-servers`, `GET /mcp-servers/luma` (siehe [`mcp`]).
+//! * **Link-Fenster** – `GET /link-check?url=`: lässt sich ein Link einbetten? (siehe [`links`])
 //! * **Export** – `GET /threads/<id>/export`: der Chat als Markdown-Datei.
 //! * **Sicherungen** – `GET/POST /backups`, `DELETE /backups/<name>`, `GET /backups/<name>/download`,
 //!   `PUT /backups/settings` (Administratoren): Abbild der Datenbank unter `<data>/backups`
 //!   (`VACUUM INTO`, auch im laufenden Betrieb in sich stimmig); täglich von selbst, die letzten
 //!   sieben bleiben.
+
+pub mod links;
+pub mod mcp;
 
 use crate::auth::{AdminUser, CurrentUser};
 use crate::db::{self, now};
@@ -33,6 +38,10 @@ pub fn api_routes() -> Vec<Route> {
         put_instructions,
         get_project_instructions,
         put_project_instructions,
+        mcp::get_mcp_servers,
+        mcp::put_mcp_servers,
+        mcp::luma_status,
+        links::link_check,
         export_thread,
         list_backups,
         create_backup,

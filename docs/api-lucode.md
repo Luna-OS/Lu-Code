@@ -66,6 +66,9 @@ Nur für Administratoren.
 | GET | `/search?q=&limit=` | → `SearchResults` – eigene Chats, deren Titel passt (`threads`), und Nachrichten von dir und den Agenten mit dem Begriff (`messages`, mit Ausschnitt); ab zwei Zeichen |
 | GET, PUT | `/instructions` | `Instructions { text }` – eigene Anweisungen des Benutzers (höchstens 6000 Zeichen) |
 | GET, PUT | `/projects/<id>/instructions` | dasselbe je Projekt (nur der Besitzer, sonst `404`) |
+| GET, PUT | `/mcp-servers` | `McpServers { json, names }` – eigene MCP-Server: die `mcpServers`-Konfiguration wie für Claude Desktop (höchstens 20000 Zeichen; `400` mit Grund bei ungültigem JSON, fehlendem `command`/`url` oder reservierten Namen `lucode`, `nrzgit`, `lugit`, `github`) |
+| GET | `/mcp-servers/luma` | → `LumaStatus { configured, running, repo }` – Luma eingetragen? Läuft es auf diesem Rechner (Port 47821)? |
+| GET | `/link-check?url=` | → `LinkCheck { embeddable }` – lässt sich die Seite im Link-Fenster einbetten (`X-Frame-Options`, CSP `frame-ancestors`)? |
 | GET | `/threads/<id>/export` | der Chat als Markdown-Datei (`Content-Disposition: attachment`) |
 | GET | `/backups` | → `BackupList` (Administratoren) |
 | POST | `/backups` | jetzt sichern → `BackupList` |
@@ -76,6 +79,22 @@ Nur für Administratoren.
 **Anweisungen** stehen bei jedem Lauf am Ende des Systemhinweises (`extras::instructions_hint`,
 eingehängt in `agents/runs.rs`): erst die des Benutzers, in einem Projekt zusätzlich die des
 Projekts – für jede Agent-Art gleich, auch für Subagenten und Bots.
+
+**Eigene MCP-Server** (`extras::mcp`, Einstellungen → MCP-Server) bekommt jeder Lauf des Benutzers
+zusätzlich zu `lucode` und den Git-Plattformen – Agenten, Subagenten und Bots, nicht „nur lesen“.
+`agents/runs.rs` übersetzt sie je CLI: Claude Code `mcp.json`, Codex `-c mcp_servers.<name>.*`,
+Gemini `settings.json` im Home des Kontos (die eigenen Namen merkt `lucode-mcp.json` daneben, um
+gelöschte wieder zu entfernen), OpenCode/Kilo `mcp` (`local`/`remote`), Grok `.grok/settings.json`.
+Die `env` eines Servers als Programm steht zusätzlich in der Umgebung des CLIs (Claude Code setzt
+`${VAR}` in `args` selbst ein). Der Systemhinweis nennt die Namen. Ist Luma nicht erreichbar, zeigt
+der Tab einen Link auf das Repository von Luma.
+
+**Link-Fenster** (`ui/src/components/linkpanel.rs`): Ein Klick auf einen fremden Link in einer
+Antwort öffnet ein verschiebbares, in der Grösse änderbares Fenster mit der Seite in einem
+`iframe` (`sandbox` ohne `allow-top-navigation`); verbietet die Seite das Einbetten, bietet es den
+Browser an. Mit ⌘/Strg/Umschalt geht der Link an den Browser. In der App lässt das Hauptfenster
+keine fremden Seiten mehr zu (`main_nav_allowed`, sie gehen an den Browser) – unter macOS meldet
+WebKit dort auch Seiten im `iframe`, darum gibt die Oberfläche `linkpanel:1`/`:0` an die Shell.
 
 **Sicherungen** sind Abbilder der Datenbank (`VACUUM INTO`, in sich stimmig auch im Betrieb) unter
 `<data>/backups`: `lucode-<unix>.db` (von Hand) und `lucode-auto-<unix>.db` (täglich, die letzten

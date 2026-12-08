@@ -4,5 +4,6 @@
 pub mod common;
 pub mod diff;
 pub mod highlight;
+pub mod linkpanel;
 pub mod overlay;
 pub mod widgets;

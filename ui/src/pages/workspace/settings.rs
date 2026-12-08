@@ -1,6 +1,6 @@
 //! Einstellungen im ganzen Fenster: links die Abschnitte (statt der Seitenleiste), oben rechts X
 //! zurück zur Seite davor. Profil (mit Passwort und Abmelden), Nutzung (Limits, Kosten, Tokens,
-//! Statistik), nrzGit (Adresse, Token, Anleitung), Agenten (`agents::AccountsSettings`), KI-Ketten
+//! Statistik), nrzGit (Adresse, Token, Anleitung), MCP-Server (Luma und eigene), Agenten (`agents::AccountsSettings`), KI-Ketten
 //! (`agents::ChainsSettings`), Werkzeuge (`agents::ToolsSettings`), Dieter (Sprachsteuerung),
 //! Erscheinungsbild (Thema, Durchsichtig, Modus, Sprache); in der App „App“; für Administratoren
 //! Benutzer und Instanz.
@@ -25,7 +25,7 @@ pub fn Settings(section: String) -> Element {
     let Some(me) = ME.read().clone() else {
         return rsx! { div { class: "mx-auto max-w-xl p-6", Callout { text: tr("Bitte anmelden.") } } };
     };
-    let mut known = vec!["profile", "usage", "nrzgit", "agents", "instructions", "chains", "tools", "dieter", "mobile", "appearance"];
+    let mut known = vec!["profile", "usage", "nrzgit", "agents", "instructions", "mcp", "chains", "tools", "dieter", "mobile", "appearance"];
     // Nur in der App (macOS, Windows): Updates, Code-Sperre, Ordner
     let app = crate::util::in_app();
     if app {
@@ -42,6 +42,7 @@ pub fn Settings(section: String) -> Element {
         entry("nrzgit", tr("Git-Plattformen"), rsx! { icons::GitPullRequest {} }),
         entry("agents", tr("Agenten"), rsx! { icons::Bot {} }),
         entry("instructions", tr("Anweisungen"), rsx! { icons::ScrollText {} }),
+        entry("mcp", tr("MCP-Server"), rsx! { icons::Plug {} }),
         entry("chains", tr("KI-Ketten"), rsx! { icons::Workflow {} }),
         entry("tools", tr("Werkzeuge"), rsx! { icons::Wrench {} }),
         entry("dieter", tr("Dieter (Sprache)"), rsx! { icons::Mic {} }),
@@ -84,6 +85,7 @@ pub fn Settings(section: String) -> Element {
         "app" => rsx! { AppSection {} },
         "users" => rsx! { UsersSection {} },
         "instructions" => rsx! { super::extras::InstructionsSection {} },
+        "mcp" => rsx! { super::extras::McpSection {} },
         "instance" => rsx! {
             InstanceSection {}
             super::extras::BackupSection {}

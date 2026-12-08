@@ -1,5 +1,6 @@
 //! Was luCode über nrzCode hinaus kann: Suche über alle Chats (Befehlspalette), eigene
-//! Anweisungen an die Agenten (je Benutzer und je Projekt), Sicherungen der Datenbank.
+//! Anweisungen an die Agenten (je Benutzer und je Projekt), eigene MCP-Server, Sicherungen der
+//! Datenbank.
 
 use serde::{Deserialize, Serialize};
 
@@ -70,4 +71,43 @@ pub struct BackupList {
 #[serde(rename_all = "camelCase", default)]
 pub struct BackupSettings {
     pub auto: bool,
+}
+
+/// `GET/PUT /api/v1/mcp-servers` – eigene MCP-Server des Benutzers: die `mcpServers`-Konfiguration
+/// als JSON, wie man sie für Claude Desktop oder Cursor einträgt (`command`/`args`/`env` für
+/// Server als Programm, `url`/`headers` für Server über HTTP). Leer = keine.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct McpServers {
+    pub json: String,
+    /// Namen der Server (Antwort; beim Speichern ohne Bedeutung)
+    pub names: Vec<String>,
+}
+
+/// Längste Konfiguration (Zeichen).
+pub const MAX_MCP_CONFIG: usize = 20000;
+
+/// `GET /api/v1/mcp-servers/luma` – Luma (MCP-Server für die Agenten) eingetragen und erreichbar?
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LumaStatus {
+    /// In den eigenen MCP-Servern steht ein Server „luma“
+    pub configured: bool,
+    /// Luma läuft auf dem Rechner von luCode (Port [`LUMA_PORT`])
+    pub running: bool,
+    /// Repository von Luma (zum Installieren)
+    pub repo: String,
+}
+
+/// Port, auf dem Luma seinen MCP-Server anbietet (`http://127.0.0.1:47821/mcp`).
+pub const LUMA_PORT: u16 = 47821;
+
+/// Repository von Luma.
+pub const LUMA_REPO: &str = "https://github.com/Luna-OS/Luma";
+
+/// `GET /api/v1/link-check?url=` – lässt sich die Seite in luCode einbetten (Link-Fenster)?
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LinkCheck {
+    pub embeddable: bool,
 }
