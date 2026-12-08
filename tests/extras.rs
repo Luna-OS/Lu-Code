@@ -1,10 +1,11 @@
 //! Was luCode über nrzCode hinaus kann: Suche über alle Chats, eigene Anweisungen (Benutzer und
-//! Projekt, im Systemhinweis der Läufe), Export als Markdown, Sicherungen der Datenbank.
+//! Projekt, im Systemhinweis der Läufe), eigene MCP-Server (Luma), Link-Fenster, Export als Markdown,
+//! Sicherungen der Datenbank.
 
 mod common;
 
 use common::{json, TestApp, TestUser};
-use lucode_shared::extras::{BackupList, Instructions, SearchResults};
+use lucode_shared::extras::{BackupList, Instructions, LinkCheck, LumaStatus, McpServers, SearchResults};
 use lucode_shared::workspace::{InstanceSettings, NrzGitStatus};
 use lucode_shared::Me;
 use rocket::http::Status;
@@ -232,3 +233,62 @@ async fn frische_instanz_bietet_nur_github_an() {
     assert_eq!(me.offered_forges, ["lugit", "github"], "Verbundenes bleibt");
 }
 
+
+#[rocket::async_test]
+async fn eigene_mcp_server() {
+    let t = TestApp::new().await;
+    let anna = t.user("Anna", false).await;
+    let ben = t.user("Ben", false).await;
+    let put = |user: TestUser, text: &'static str| {
+        let client = &t.client;
+        async move {
+            let res = client.put("/api/v1/mcp-servers").private_cookie(user.cookie.clone()).header(json()).body(j!({ "json": text }).to_string()).dispatch().await;
+            (res.status(), res.into_string().await.unwrap_or_default())
+        }
+    };
+    let m: McpServers = get(&t, &anna, "/api/v1/mcp-servers").await;
+    assert!(m.json.is_empty() && m.names.is_empty());
+    let l: LumaStatus = get(&t, &anna, "/api/v1/mcp-servers/luma").await;
+    assert!(!l.configured && l.repo.starts_with("https://github.com/"));
+
+    // Kaputte Konfiguration und reservierte Namen: abgelehnt, mit Grund
+    let (st, body) = put(anna.clone(), "{nope").await;
+    assert_eq!(st, Status::BadRequest, "{body}");
+    let (st, _) = put(anna.clone(), r#"{"mcpServers":{"lucode":{"command":"x"}}}"#).await;
+    assert_eq!(st, Status::BadRequest);
+
+    // Die Konfiguration von Luma, wie man sie für Claude Desktop einträgt
+    let (st, body) = put(
+        anna.clone(),
+        r#"{"mcpServers":{"luma":{"command":"npx","args":["-y","mcp-remote","http://127.0.0.1:47821/mcp","--allow-http","--header","Authorization:${LUMA_AUTH}"],"env":{"LUMA_AUTH":"Bearer geheim"}}}}"#,
+    )
+    .await;
+    assert_eq!(st, Status::Ok, "{body}");
+    let m: McpServers = get(&t, &anna, "/api/v1/mcp-servers").await;
+    assert_eq!(m.names, vec!["luma".to_string()]);
+    assert!(m.json.contains("mcp-remote") && m.json.contains('\n'), "eingerückt gespeichert: {}", m.json);
+    let l: LumaStatus = get(&t, &anna, "/api/v1/mcp-servers/luma").await;
+    assert!(l.configured);
+    let servers = lucode::extras::mcp::servers(&t.state, anna.id).await;
+    assert_eq!(servers.len(), 1);
+    // Je Benutzer: Ben sieht und bekommt sie nicht
+    let m: McpServers = get(&t, &ben, "/api/v1/mcp-servers").await;
+    assert!(m.json.is_empty());
+    assert!(lucode::extras::mcp::servers(&t.state, ben.id).await.is_empty());
+
+    // Leeren = keine
+    let (st, _) = put(anna.clone(), "  ").await;
+    assert_eq!(st, Status::Ok);
+    assert!(lucode::extras::mcp::servers(&t.state, anna.id).await.is_empty());
+    assert_eq!(t.client.get("/api/v1/mcp-servers").dispatch().await.status(), Status::Unauthorized);
+}
+
+#[rocket::async_test]
+async fn link_fenster() {
+    let t = TestApp::new().await;
+    let anna = t.user("Anna", false).await;
+    // Keine Web-Adresse: nie einbetten
+    let c: LinkCheck = get(&t, &anna, "/api/v1/link-check?url=file%3A%2F%2F%2Fetc%2Fpasswd").await;
+    assert!(!c.embeddable);
+    assert_eq!(t.client.get("/api/v1/link-check?url=https%3A%2F%2Fexample.com").dispatch().await.status(), Status::Unauthorized);
+}

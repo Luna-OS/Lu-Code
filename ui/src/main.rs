@@ -118,6 +118,7 @@ fn App() -> Element {
     use_hook(util::install_spin_sync);
     use_hook(popup::install);
     use_hook(components::overlay::install_image_clicks);
+    use_hook(components::linkpanel::install_link_clicks);
     // Milchglas der App, ⌘, / Strg+, für die Einstellungen, Thema „wie das System“ live,
     // Update-Stand der App für „Nach Updates suchen“
     use_hook(state::apply_glass);
@@ -145,6 +146,7 @@ fn App() -> Element {
         }
         ConfirmHost {}
         ImageViewerHost {}
+        components::linkpanel::LinkPanelHost {}
         Toaster {}
     }
 }

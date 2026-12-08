@@ -590,6 +590,8 @@ fn main() {
                         }
                     } else if !trusted {
                         tracing::warn!("Nachricht aus fremder Seite ignoriert");
+                    } else if let Some(on) = msg.strip_prefix("linkpanel:") {
+                        LINK_PANEL.store(on == "1", Ordering::Relaxed);
                     } else if let Some(code) = msg.strip_prefix("lock:unlock:") {
                         if let Some((_, wv)) = &main_window {
                             match lock.unlock(code) {
@@ -956,6 +958,7 @@ fn build_webview(
     let p_load = proxy.clone();
     let p_new = proxy.clone();
     let port_ipc = server_port.clone();
+    let port_nav = server_port.clone();
     // Entwicklerwerkzeuge nur im Debug-Build oder mit LUCODE_DEVTOOLS=1 – sonst liesse sich die
     // Code-Sperre über „Element untersuchen" entfernen.
     let devtools = cfg!(debug_assertions) || std::env::var("LUCODE_DEVTOOLS").is_ok_and(|v| v == "1");
@@ -991,6 +994,20 @@ fn build_webview(
             if matches!(ev, PageLoadEvent::Finished) {
                 let _ = p_load.send_event(UserEvent::PageLoaded(id));
             }
+        })
+        // Das Hauptfenster bleibt bei luCode: Ein Link, der es auf eine fremde Seite führen würde
+        // (etwa ein Link in einer Antwort, oder eine Seite, die sich selbst weiterleitet), geht an
+        // den Browser – sonst liegt die fremde Seite über der ganzen App, ohne Weg zurück.
+        .with_navigation_handler(move |url| {
+            if !is_main {
+                return true;
+            }
+            let port = *port_nav.lock().unwrap();
+            if main_nav_allowed(&url, port, LINK_PANEL.load(Ordering::Relaxed)) {
+                return true;
+            }
+            open_url(&url);
+            false
         })
         .with_new_window_req_handler(move |url, _features| {
             // Eigene Seiten (Anhänge, Vorschau) in einem App-Fenster, alles andere im Browser
@@ -1152,6 +1169,29 @@ fn show_lock(wv: &WebView) {
 
 fn is_local(url: &str) -> bool {
     url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+}
+
+/// Ist in der Oberfläche ein Link-Fenster (eingebettete Seite) offen? Gemeldet mit `linkpanel:1`/`:0`.
+static LINK_PANEL: AtomicBool = AtomicBool::new(false);
+
+/// Darf das Hauptfenster diese Adresse laden? Eigene Seiten (Server von luCode, Lade- und
+/// Sperrseite) ja, fremde Web-Seiten nein. Unter macOS meldet WebKit auch die Seiten in einem
+/// `iframe` hier – solange das Link-Fenster offen ist, gehen fremde Seiten darum durch (die
+/// Oberfläche bettet sie mit `sandbox` ein, sie können das Hauptfenster nicht ersetzen).
+fn main_nav_allowed(url: &str, server_port: Option<u16>, panel_open: bool) -> bool {
+    let u = url.trim_start().to_ascii_lowercase();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        // about:, data:, blob: und eigene Schemata der Lade- und Sperrseite
+        return true;
+    }
+    let own = match server_port {
+        Some(p) => [format!("http://127.0.0.1:{p}"), format!("http://localhost:{p}")]
+            .iter()
+            .any(|base| u.strip_prefix(base.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))),
+        // Server noch nicht gestartet: nur lokale Seiten
+        None => is_local(&u),
+    };
+    own || (cfg!(target_os = "macos") && panel_open)
 }
 
 /// Liegt Milchglas hinter dem Hauptfenster? (Gesetzt vor dem ersten WebView.)
@@ -1686,7 +1726,23 @@ fn init_logging() -> Option<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_web_url;
+    use super::{is_web_url, main_nav_allowed};
+
+    #[test]
+    fn main_window_stays_with_lucode() {
+        let p = Some(48120);
+        assert!(main_nav_allowed("http://127.0.0.1:48120/", p, false));
+        assert!(main_nav_allowed("http://127.0.0.1:48120/t/5?x=1", p, false));
+        assert!(main_nav_allowed("about:blank", p, false));
+        assert!(main_nav_allowed("data:text/html,x", p, false));
+        // Fremde Seiten (auch ein anderer Port auf diesem Rechner) nicht
+        assert!(!main_nav_allowed("https://discord.com/invite/x", p, false));
+        assert!(!main_nav_allowed("http://127.0.0.1:481200/", p, false));
+        assert!(!main_nav_allowed("http://127.0.0.1:47821/", p, false));
+        assert!(main_nav_allowed("http://127.0.0.1:5173/", None, false));
+        // Mit offenem Link-Fenster: unter macOS kommen die Seiten im iframe hier vorbei
+        assert_eq!(main_nav_allowed("https://example.com/", p, true), cfg!(target_os = "macos"));
+    }
 
     #[test]
     fn only_web_addresses_reach_the_shell() {

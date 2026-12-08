@@ -18,6 +18,7 @@ use super::{env, runtime, tools};
 use crate::auth::session::{hash_token, new_token};
 use crate::db::now;
 use crate::error::{AppError, AppResult};
+use crate::extras::mcp::{ExtraKind, ExtraMcp};
 use crate::AppState;
 use lucode_shared::agents::{EditDiff, SystemData, ToolCall, UserMessageData};
 use lucode_shared::{AgentKind, Message, ThreadStatus};
@@ -508,6 +509,8 @@ impl Job {
                 .collect(),
             // Claude Code lädt MCP-Werkzeuge bei Bedarf (Tool Search) – die anderen CLIs alle vorab
             gateway: !uses_tool_search(kind),
+            // Eigene MCP-Server des Benutzers (Einstellungen → MCP-Server, z. B. Luma)
+            extra: crate::extras::mcp::servers(&state, t.user_id).await,
         };
 
         let resume = if spec(kind).supports_resume && !t.provider_session_id.is_empty() { Some(t.provider_session_id.clone()) } else { None };
@@ -817,7 +820,7 @@ async fn side_run(state: &AppState, t: ThreadRow, workdir: &Path, prompt: &str, 
             side.effort = if spec(kind).effort("low").is_some() { "low".into() } else { String::new() };
         }
     }
-    let mcp = Mcp { url: String::new(), token: String::new(), forges: Vec::new(), gateway: true };
+    let mcp = Mcp { url: String::new(), token: String::new(), forges: Vec::new(), gateway: true, extra: Vec::new() };
     let ctx = Ctx { kind, t: &side, acc: &acc, workdir, rundir: &rundir, mcp: &mcp, hint, history: String::new(), prompt, files: &[], refs: &[], resume: None };
     let inv = invocation(state, &ctx).await;
     let result = async {
@@ -1410,6 +1413,8 @@ pub struct Mcp {
     /// `lugit_find`/`lugit_call` von lucode (spart die ~150 Werkzeug-Schemas je Plattform im
     /// Kontext bei CLIs ohne eigene Werkzeugsuche)
     pub gateway: bool,
+    /// Eigene MCP-Server des Benutzers (immer direkt angebunden)
+    pub extra: Vec<ExtraMcp>,
 }
 
 /// MCP-Server einer Git-Plattform.
@@ -1493,6 +1498,10 @@ pub fn forge_hint(mcp: &Mcp) -> String {
     }
     if mcp.forges.len() > 1 {
         h.push_str("Use the platform the project's git remote points to.\n");
+    }
+    if !mcp.extra.is_empty() {
+        let names: Vec<&str> = mcp.extra.iter().map(|e| e.name.as_str()).collect();
+        h.push_str(&format!("MCP servers the user added: {} – use them when a request concerns them.\n", names.join(", ")));
     }
     h
 }
@@ -1611,6 +1620,12 @@ fn mcp_env(mcp: &Mcp) -> Vec<(String, String)> {
         env.push((f.url_var(), f.url.clone()));
         env.push((f.token_var(), f.token.clone()));
     }
+    // Umgebung der eigenen Server auch für das CLI: Claude Code setzt `${VAR}` in `args` selbst ein
+    for e in &mcp.extra {
+        if let ExtraKind::Stdio { env: vars, .. } = &e.server {
+            env.extend(vars.iter().cloned());
+        }
+    }
     env
 }
 
@@ -1638,6 +1653,13 @@ async fn invocation(state: &AppState, ctx: &Ctx<'_>) -> AppResult<Invocation> {
             );
             for f in ctx.mcp.direct_git() {
                 servers.insert(f.name.into(), json!({"type": "http", "url": f.url, "headers": {"Authorization": format!("Bearer {}", f.token)}}));
+            }
+            for e in &ctx.mcp.extra {
+                let v = match &e.server {
+                    ExtraKind::Stdio { command, args, env } => json!({"type": "stdio", "command": command, "args": args, "env": obj(env)}),
+                    ExtraKind::Http { url, headers } => json!({"type": "http", "url": url, "headers": obj(headers)}),
+                };
+                servers.insert(e.name.clone(), v);
             }
             let cfg = ctx.rundir.join("mcp.json");
             tokio::fs::write(&cfg, serde_json::to_vec_pretty(&json!({"mcpServers": if ro { serde_json::Map::new() } else { servers }})).unwrap_or_default()).await?;
@@ -1732,6 +1754,26 @@ async fn invocation(state: &AppState, ctx: &Ctx<'_>) -> AppResult<Invocation> {
                 cfg.push(format!("mcp_servers.{name}.tool_timeout_sec=3600"));
                 cfg.push(format!("mcp_servers.{name}.startup_timeout_sec=30"));
             }
+            for e in ctx.mcp.extra.iter().filter(|_| !ro) {
+                let name = &e.name;
+                match &e.server {
+                    ExtraKind::Stdio { command, args, env } => {
+                        cfg.push(format!("mcp_servers.{name}.command={}", toml_str(command)));
+                        cfg.push(format!("mcp_servers.{name}.args={}", serde_json::to_string(args).unwrap_or_else(|_| "[]".into())));
+                        if !env.is_empty() {
+                            cfg.push(format!("mcp_servers.{name}.env={}", toml_table(env)));
+                        }
+                    }
+                    ExtraKind::Http { url, headers } => {
+                        cfg.push(format!("mcp_servers.{name}.url={}", toml_str(url)));
+                        if !headers.is_empty() {
+                            cfg.push(format!("mcp_servers.{name}.http_headers={}", toml_table(headers)));
+                        }
+                    }
+                }
+                cfg.push(format!("mcp_servers.{name}.tool_timeout_sec=600"));
+                cfg.push(format!("mcp_servers.{name}.startup_timeout_sec=60"));
+            }
             cfg.push(format!("developer_instructions={}", toml_str(&ctx.hint)));
             for c in cfg {
                 args.extend(["-c".into(), c]);
@@ -1744,7 +1786,7 @@ async fn invocation(state: &AppState, ctx: &Ctx<'_>) -> AppResult<Invocation> {
             args.push("-".into());
         }
         AgentKind::Gemini => {
-            gemini_settings(ctx.acc, state, ctx.mcp.direct_git()).await?;
+            gemini_settings(ctx.acc, state, ctx.mcp.direct_git(), &ctx.mcp.extra).await?;
             let new_session = ctx.resume.is_none();
             let prompt = full_prompt(ctx, new_session, &all_paths);
             args.extend(["--output-format", "stream-json", "--skip-trust"].map(String::from));
@@ -1782,6 +1824,19 @@ async fn invocation(state: &AppState, ctx: &Ctx<'_>) -> AppResult<Invocation> {
                     json!({"type": "remote", "url": f.url, "enabled": true, "oauth": false, "timeout": 600_000,
                            "headers": {"Authorization": format!("Bearer {}", f.token)}}),
                 );
+            }
+            for e in &ctx.mcp.extra {
+                let v = match &e.server {
+                    ExtraKind::Stdio { command, args, env } => {
+                        let mut cmd = vec![command.clone()];
+                        cmd.extend(args.iter().cloned());
+                        json!({"type": "local", "command": cmd, "environment": obj(env), "enabled": true, "timeout": 600_000})
+                    }
+                    ExtraKind::Http { url, headers } => {
+                        json!({"type": "remote", "url": url, "enabled": true, "oauth": false, "timeout": 600_000, "headers": obj(headers)})
+                    }
+                };
+                servers.insert(e.name.clone(), v);
             }
             let cfg = if ro {
                 json!({"autoupdate": false,
@@ -1826,10 +1881,24 @@ fn toml_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
+/// TOML-Tabelle in einer Zeile: `{ "A" = "1", "B" = "2" }`.
+fn toml_table(pairs: &[(String, String)]) -> String {
+    let items: Vec<String> = pairs.iter().map(|(k, v)| format!("{} = {}", toml_str(k), toml_str(v))).collect();
+    format!("{{ {} }}", items.join(", "))
+}
+
+/// Paare als JSON-Objekt (Umgebung, Kopfzeilen).
+fn obj(pairs: &[(String, String)]) -> Value {
+    Value::Object(pairs.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect())
+}
+
 /// Gemini liest MCP-Server nur aus den Einstellungen: im Home des Kontos die Server mit
 /// Umgebungsvariablen eintragen (Token und Adresse je Lauf über die Umgebung).
-async fn gemini_settings(acc: &AccountRow, state: &AppState, forges: &[Forge]) -> AppResult<()> {
+async fn gemini_settings(acc: &AccountRow, state: &AppState, forges: &[Forge], extra: &[ExtraMcp]) -> AppResult<()> {
     let path = accounts::home(state, acc.id).join(".gemini").join("settings.json");
+    // Namen der eigenen Server vom letzten Lauf (um gelöschte wieder zu entfernen)
+    let managed = path.with_file_name("lucode-mcp.json");
+    let previous: Vec<String> = tokio::fs::read(&managed).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut v: Value = match tokio::fs::read_to_string(&path).await {
         Ok(t) => match serde_json::from_str(&t) {
             Ok(v) => v,
@@ -1864,11 +1933,23 @@ async fn gemini_settings(acc: &AccountRow, state: &AppState, forges: &[Forge]) -
                 }
             }
         }
+        for name in &previous {
+            servers.remove(name);
+        }
+        for e in extra {
+            let v = match &e.server {
+                ExtraKind::Stdio { command, args, env } => json!({"command": command, "args": args, "env": obj(env), "timeout": 600_000, "trust": true}),
+                ExtraKind::Http { url, headers } => json!({"httpUrl": url, "headers": obj(headers), "timeout": 600_000, "trust": true}),
+            };
+            servers.insert(e.name.clone(), v);
+        }
     }
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     tokio::fs::write(&path, serde_json::to_vec_pretty(&v).unwrap_or_default()).await?;
+    let names: Vec<&str> = extra.iter().map(|e| e.name.as_str()).collect();
+    let _ = tokio::fs::write(&managed, serde_json::to_vec(&names).unwrap_or_default()).await;
     Ok(())
 }
 
@@ -1892,6 +1973,13 @@ async fn grok_settings(workdir: &Path, mcp: &Mcp) {
             f.name.into(),
             json!({"name": f.name, "transport": {"type": "http", "url": f.url, "headers": {"Authorization": format!("Bearer {}", f.token)}}}),
         );
+    }
+    for e in &mcp.extra {
+        let transport = match &e.server {
+            ExtraKind::Stdio { command, args, env } => json!({"type": "stdio", "command": command, "args": args, "env": obj(env)}),
+            ExtraKind::Http { url, headers } => json!({"type": "http", "url": url, "headers": obj(headers)}),
+        };
+        servers.insert(e.name.clone(), json!({"name": e.name, "transport": transport}));
     }
     if tokio::fs::create_dir_all(&dir).await.is_err() {
         return;

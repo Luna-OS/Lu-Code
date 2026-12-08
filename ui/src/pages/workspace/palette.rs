@@ -93,6 +93,7 @@ fn commands(admin: bool) -> Vec<(String, Ico, Go)> {
         (tr("Einstellungen"), Ico::Settings, Go::To(settings_route())),
         (tr("Nutzung und Limits"), Ico::Gauge, settings("usage")),
         (tr("Eigene Anweisungen an die Agenten"), Ico::Notes, settings("instructions")),
+        (tr("MCP-Server und Luma für die Agenten"), Ico::Notes, settings("mcp")),
         (tr("Erscheinungsbild: Thema, Akzentfarbe, Sterne"), Ico::Theme, settings("appearance")),
         (tr("Thema: Nacht"), Ico::Theme, Go::Theme("dark")),
         (tr("Thema: Tag"), Ico::Theme, Go::Theme("light")),

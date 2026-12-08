@@ -151,5 +151,22 @@
   "Bitte die Adresse der Git-Plattform angeben.": "Please enter the address of the git platform.",
   "Die Adresse der Git-Plattform ist ungültig.": "The address of the git platform is invalid.",
   "Bitte zuerst eine Git-Plattform verbinden (Einstellungen → Git-Plattformen).": "Please connect a git platform first (Settings → Git platforms).",
-  "Pull Requests gibt es nur für Projekte von einer Git-Plattform.": "Pull requests exist only for projects from a git platform."
+  "Pull Requests gibt es nur für Projekte von einer Git-Plattform.": "Pull requests exist only for projects from a git platform.",
+  "MCP-Server": "MCP servers",
+  "MCP-Server und Luma für die Agenten": "MCP servers and Luma for the agents",
+  "Luma gibt den Agenten Zugriff auf deinen Rechner – einmal hier eintragen, dann können alle Agenten und Bots es benutzen, ohne dass du die Konfiguration jedes Mal in den Chat schickst.": "Luma gives the agents access to your computer – add it here once and every agent and bot can use it, without you sending the configuration into the chat each time.",
+  "Prüfe …": "Checking …",
+  "Luma ist eingetragen und läuft – die Agenten bekommen es bei jedem Lauf.": "Luma is set up and running – the agents get it on every run.",
+  "Luma ist eingetragen, läuft aber gerade nicht auf diesem Rechner. Starte Luma, dann können die Agenten es benutzen.": "Luma is set up but not running on this computer right now. Start Luma and the agents can use it.",
+  "Luma läuft auf diesem Rechner, ist aber noch nicht eingetragen. Kopiere in Luma die MCP-Konfiguration und füge sie unten ein.": "Luma is running on this computer but isn't set up yet. Copy the MCP configuration in Luma and paste it below.",
+  "Du hast Luma noch nicht? Installiere es, starte es und füge danach seine MCP-Konfiguration unten ein.": "Don't have Luma yet? Install it, start it, then paste its MCP configuration below.",
+  "Luma auf GitHub": "Luma on GitHub",
+  "Erneut prüfen": "Check again",
+  "Füge die „mcpServers“-Konfiguration ein, wie du sie für Claude Desktop oder Cursor schreibst – Server als Programm (command, args, env) oder über HTTP (url, headers). Jeder Agent bekommt sie bei jedem Lauf, egal ob Claude Code, Codex, Gemini, OpenCode, Kilo oder Grok – auch Subagenten und Bots. Chats „nur lesen“ bleiben ohne.": "Paste the “mcpServers” configuration the way you'd write it for Claude Desktop or Cursor – servers as a program (command, args, env) or over HTTP (url, headers). Every agent gets them on every run, whether Claude Code, Codex, Gemini, OpenCode, Kilo or Grok – subagents and bots too. Read-only chats go without.",
+  "Aktiv: {0}": "Active: {0}",
+  "Die Server laufen auf dem Rechner, auf dem luCode läuft – Adressen wie 127.0.0.1 meinen diesen Rechner. Tokens in der Konfiguration bleiben in luCode und gehen nur an die Agenten-CLIs.": "The servers run on the computer luCode runs on – addresses like 127.0.0.1 mean that computer. Tokens in the configuration stay in luCode and only go to the agent CLIs.",
+  "Verkleinern": "Restore size",
+  "Vergrössern": "Maximise",
+  "Diese Seite lässt sich nicht in luCode anzeigen": "This page can't be shown inside luCode",
+  "Die Seite verbietet, in anderen Anwendungen eingebettet zu werden. Öffne sie im Browser.": "The page doesn't allow being embedded in other apps. Open it in your browser."
 }
