@@ -102,8 +102,8 @@ pub struct LumaStatus {
 /// Port, auf dem Luma seinen MCP-Server anbietet (`http://127.0.0.1:47821/mcp`).
 pub const LUMA_PORT: u16 = 47821;
 
-/// Repository von Luma.
-pub const LUMA_REPO: &str = "https://github.com/Luna-OS/Luma";
+/// Repository von Luma (Moon-Browser).
+pub const LUMA_REPO: &str = "https://github.com/Luna-OS/Moon-Browser";
 
 /// `GET /api/v1/link-check?url=` – lässt sich die Seite in luCode einbetten (Link-Fenster)?
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
