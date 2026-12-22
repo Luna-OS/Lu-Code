@@ -1,4 +1,4 @@
-//! Startseite: Begrüssung, Projekt wählen (oder ohne Projekt), Composer für einen neuen Thread,
+//! Startseite: offene Rückfragen der Agenten („Braucht dich“), Begrüssung, Projekt wählen (oder ohne Projekt), Composer für einen neuen Thread,
 //! darunter die letzten Threads und Projekte. Ohne Verbindung zu einer Git-Plattform steht oben
 //! eine deutliche Karte „Mit … verbinden“ – sie nennt nur die Plattformen, die diese Instanz
 //! anbietet (eine frische: GitHub).
@@ -61,6 +61,8 @@ pub fn Home() -> Element {
         div { class: if pending.is_some() { "hidden" } else { "mx-auto flex w-full max-w-3xl flex-col gap-8 px-4 py-8" },
             // Umzug von nrzCode anbieten, solange noch nichts übernommen ist
             super::import::ImportBanner {}
+            // Agenten, die auf eine Antwort warten: direkt hier beantworten
+            crate::pages::agents::InboxSection {}
             if !connected {
                 ConnectCard {}
             }

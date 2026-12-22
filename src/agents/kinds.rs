@@ -298,13 +298,19 @@ impl Spec {
 #[get("/agents")]
 async fn list(state: &State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<AgentInfo>>> {
     let all = accounts::list_for(state, user.id()).await?;
-    let mut out = Vec::new();
-    for s in SPECS.iter() {
+    // Alle Programme gleichzeitig nach ihrer Version fragen (nacheinander dauert der erste Aufruf
+    // nach dem Start mehrere Sekunden)
+    let found = futures::future::join_all(SPECS.iter().map(|s| async move {
         let bin = tools::find_agent(state, s.kind);
         let version = match &bin {
             Some((p, _)) => tools::version_of(state, p).await,
             None => String::new(),
         };
+        (s, bin, version)
+    }))
+    .await;
+    let mut out = Vec::new();
+    for (s, bin, version) in found {
         out.push(AgentInfo {
             kind: s.kind,
             name: s.kind.name().into(),

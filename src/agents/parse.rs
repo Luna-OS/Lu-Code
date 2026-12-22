@@ -49,11 +49,12 @@ pub enum Ev {
 pub struct Parser {
     pub kind: AgentKind,
     session_sent: bool,
+    grok: GrokLive,
 }
 
 impl Parser {
     pub fn new(kind: AgentKind) -> Self {
-        Parser { kind, session_sent: false }
+        Parser { kind, ..Parser::default() }
     }
 
     /// Eine Zeile der Standardausgabe.
@@ -73,7 +74,7 @@ impl Parser {
             AgentKind::Codex => codex(&v),
             AgentKind::Gemini => gemini(&v),
             AgentKind::Opencode | AgentKind::Kilo => opencode(&v),
-            AgentKind::Grok => grok(&v),
+            AgentKind::Grok => grok(&v, &mut self.grok),
         };
         // Sitzungs-ID nur einmal melden
         out.retain(|e| match e {
@@ -476,12 +477,30 @@ fn opencode(v: &Value) -> Vec<Ev> {
 
 /// Grok schreibt dieselben Ereignisse wie Claude Code; eigen sind nur die Ergebnisse der Werkzeuge
 /// (JSON als Text) und MCP-Aufrufe (`use_tool` mit dem Namen des Werkzeugs in der Eingabe).
-fn grok(v: &Value) -> Vec<Ev> {
+fn grok(v: &Value, live: &mut GrokLive) -> Vec<Ev> {
+    let nested = v["parent_tool_use_id"].is_string();
+    let mut shown = false;
+    if !nested && v["type"] == "stream_event" {
+        let ev = &v["event"];
+        match ev["type"].as_str().unwrap_or("") {
+            "message_start" => *live = GrokLive { message: s(&ev["message"]["id"]), ..GrokLive::default() },
+            "content_block_delta" if ev["delta"]["type"] == "thinking_delta" => live.thinking.push_str(ev["delta"]["thinking"].as_str().unwrap_or("")),
+            "content_block_delta" if ev["delta"]["type"] == "text_delta" => live.shown = true,
+            "content_block_stop" if !live.thinking.trim().is_empty() => {
+                live.shown = true;
+                return vec![Ev::Thinking(std::mem::take(&mut live.thinking))];
+            }
+            _ => {}
+        }
+    } else if !nested && v["type"] == "assistant" {
+        shown = live.shown && !live.message.is_empty() && v["message"]["id"].as_str() == Some(live.message.as_str());
+    }
     claude(v)
         .into_iter()
         .filter_map(|ev| match ev {
             // Fehler vor dem Start (nicht angemeldet, unbekannte Sitzung) kommen ohne ID
             Ev::Session(id) if id.is_empty() => None,
+            Ev::Text(_) | Ev::Thinking(_) if shown => None,
             Ev::ToolStart { id, name, input } if name == "use_tool" => {
                 let tool = input["tool_name"].as_str().filter(|t| !t.is_empty()).map(|t| format!("mcp__{t}")).unwrap_or(name);
                 Some(Ev::ToolStart { id, name: tool, input: input["tool_input"].clone() })
@@ -496,6 +515,18 @@ fn grok(v: &Value) -> Vec<Ev> {
             ev => Some(ev),
         })
         .collect()
+}
+
+/// Was von der laufenden Antwort schon Stück für Stück angezeigt ist. Claude Code meldet jeden
+/// Block gleich nach seinem Ende noch einmal vollständig, Grok erst die ganze Nachricht am Schluss –
+/// ohne das stünde jeder Text doppelt im Chat.
+#[derive(Debug, Default)]
+struct GrokLive {
+    /// ID der Nachricht
+    message: String,
+    /// Text oder Gedanken daraus sind schon im Chat
+    shown: bool,
+    thinking: String,
 }
 
 /// Ergebnis eines Grok-Werkzeugs, z. B. `{"type":"Bash","output":[104,…],"exit_code":0}`, als Text
@@ -539,6 +570,14 @@ fn grok_output(text: &str) -> (String, bool) {
 }
 
 // ------------------------------------------------------------------ Werkzeuge beschreiben
+
+/// Pfade unterhalb der Arbeitsordner in einem Text kürzen: `/data/…/repo/src/a.rs` → `src/a.rs`.
+pub fn short_paths(text: &str, dirs: &[String]) -> String {
+    dirs.iter().map(|d| d.trim_end_matches(['/', '\\'])).filter(|d| !d.is_empty()).fold(text.to_string(), |t, d| {
+        let sep = if d.contains('\\') { '\\' } else { '/' };
+        t.replace(&format!("{d}{sep}"), "")
+    })
+}
 
 /// `path` relativ zum Ordner `dir`, wenn es darin liegt (`.` für den Ordner selbst). Windows-Pfade
 /// (`C:\…`) gelten ohne Gross-/Kleinschreibung und mit `\` wie `/` als gleich – die CLIs nennen
@@ -768,6 +807,22 @@ mod tests {
             p.line(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}},"parent_tool_use_id":null}"#),
             vec![Ev::TextDelta("Hi".into())]
         );
+        // Die ganze Nachricht kommt erst am Ende: Text und Gedanken sind dann schon da
+        let mut l = |v: Value| p.line(&v.to_string());
+        let ev = |e: Value| json!({"type": "stream_event", "parent_tool_use_id": null, "event": e});
+        l(ev(json!({"type": "message_start", "message": {"id": "msg_0"}})));
+        assert_eq!(l(ev(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Hm"}}))), vec![]);
+        assert_eq!(l(ev(json!({"type": "content_block_stop", "index": 0}))), vec![Ev::Thinking("Hm".into())]);
+        assert_eq!(l(ev(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Los"}}))), vec![Ev::TextDelta("Los".into())]);
+        assert_eq!(l(ev(json!({"type": "content_block_stop", "index": 1}))), vec![]);
+        let whole = |id: &str| {
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": id, "content": [
+                {"type": "thinking", "thinking": "Hm"}, {"type": "text", "text": "Los"}, {"type": "tool_use", "id": "c0", "name": "grep", "input": {}}]}})
+        };
+        let start = Ev::ToolStart { id: "c0".into(), name: "grep".into(), input: json!({}) };
+        assert_eq!(l(whole("msg_0")), vec![Ev::CloseText, start.clone()]);
+        // Nicht live gezeigt: vollständig
+        assert_eq!(l(whole("msg_1")), vec![Ev::Thinking("Hm".into()), Ev::Text("Los".into()), Ev::CloseText, start]);
         // MCP-Werkzeuge ruft Grok über `use_tool` auf
         let ev = p.line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"use_tool","input":{"tool_name":"lucode__ask_user","tool_input":{"question":"ok?"}}}]},"parent_tool_use_id":null}"#);
         assert!(ev.contains(&Ev::ToolStart { id: "c1".into(), name: "mcp__lucode__ask_user".into(), input: json!({"question": "ok?"}) }));
@@ -794,6 +849,13 @@ mod tests {
         let ev = p.line(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Not signed in. To authenticate …"],"session_id":""}"#);
         assert!(!ev.iter().any(|e| matches!(e, Ev::Session(_))));
         assert!(ev.iter().any(|e| matches!(e, Ev::Result { error: true, text } if text.contains("nicht angemeldet"))));
+    }
+
+    #[test]
+    fn paths_in_messages() {
+        let dirs = vec!["/data/repo".to_string(), "C:\\w".to_string()];
+        assert_eq!(short_paths("Error: /data/repo/src/a.rs does not exist.", &dirs), "Error: src/a.rs does not exist.");
+        assert_eq!(short_paths("C:\\w\\a.txt fehlt, /data/repo2/b bleibt", &dirs), "a.txt fehlt, /data/repo2/b bleibt");
     }
 
     #[test]

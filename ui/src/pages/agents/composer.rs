@@ -4,7 +4,7 @@
 //! Senden-Knopf. Ohne Thread beginnt er einen neuen; FreeStyle und eigener Worktree stehen dann in
 //! der Auswahl (Chat-Einstellungen), damit unten nur Anhängen, Auswahl und Senden bleiben.
 
-use super::data::{self, effort_label, model_label, use_agents, Selection, AGENTS, COMPOSER_DRAFT, SKILLS};
+use super::data::{self, effort_label, use_agents, Selection, AGENTS, COMPOSER_DRAFT, SKILLS};
 use super::icons::AgentIcon;
 use crate::api;
 use crate::mic;
@@ -16,7 +16,7 @@ use crate::util;
 use crate::Route;
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
-use lucode_shared::agents::{AnswerQuestion, QuestionData, FileEntry, ModelList, ModelOption, NewSubagents, NewThread, PostMessage, RetractedMessage, SubagentTask, ThreadPatch};
+use lucode_shared::agents::{AnswerQuestion, QuestionData, FileEntry, ModelOption, NewSubagents, NewThread, PostMessage, RetractedMessage, SubagentTask, ThreadPatch};
 use lucode_shared::{AgentKind, Attachment, ThreadSummary};
 use std::collections::HashMap;
 use wasm_bindgen::JsCast;
@@ -1183,7 +1183,10 @@ pub(super) fn pasted_files(e: &ClipboardEvent) -> Vec<web_sys::File> {
     util::files_of(ce.clipboard_data().and_then(|d| d.files()))
 }
 
-/// Auswahl „✳ Opus 5.5 Hoch“ (aufgebaut wie T3 Code): links die Agenten als Zeichen, in der
+/// So viele Modelle zeigt die Auswahl auf einmal.
+const MAX_MODELS: usize = 80;
+
+/// Auswahl „✳ Opus 5.6 Hoch“ (aufgebaut wie T3 Code): links die Agenten als Zeichen, in der
 /// Mitte Modelle mit Suche (⌘/Strg+1…9 wählt direkt, Enter übernimmt ein eigenes Modell), rechts
 /// die Denk-Stufe, unten Konto, eigener Worktree (`worktree` gesetzt) und Zugriff: „Voller
 /// Zugriff“ ist FreeStyle – der Agent fragt nicht mehr nach (`access` gesetzt = anbieten).
@@ -1198,29 +1201,37 @@ pub(crate) fn Picker(
     #[props(default)] worktree: Option<Signal<bool>>,
 ) -> Element {
     let mut query = use_signal(String::new);
-    let mut cli_models = use_signal(|| None::<(AgentKind, Vec<ModelOption>)>);
-    let mut loading = use_signal(|| false);
     let mut access_menu = use_signal(|| false);
     let current = agents.iter().find(|a| a.kind == sel.agent).cloned();
     let label = sel.label();
-    let models: Vec<ModelOption> = match (cli_models(), &current) {
-        (Some((k, list)), _) if k == sel.agent => list,
-        (_, Some(c)) => c.models.clone(),
-        _ => Vec::new(),
-    };
+    // Was das CLI selbst auflistet: laden, sobald die Auswahl offen ist (und bei anderem Agenten
+    // oder Konto); bis dahin die Vorschläge von luCode
+    let (kind, account) = (sel.agent, sel.account_id);
+    use_effect(use_reactive!(|(kind, account)| {
+        if open() {
+            data::load_models(kind, account, false);
+        }
+    }));
+    let models = data::models_of(sel.agent, sel.account_id);
+    let efforts = data::efforts_of(sel.agent, sel.account_id, &sel.model);
+    let loading = data::loading_models(sel.agent, sel.account_id);
     let q = query().trim().to_lowercase();
-    let shown: Vec<ModelOption> = models
+    let mut shown: Vec<ModelOption> = models
         .iter()
         .filter(|m| q.is_empty() || m.label.to_lowercase().contains(&q) || m.id.to_lowercase().contains(&q))
         .cloned()
         .collect();
     let custom = (!q.is_empty() && !models.iter().any(|m| m.id.eq_ignore_ascii_case(query().trim()))).then(|| query().trim().to_string());
-    let can_list = matches!(sel.agent, AgentKind::Codex | AgentKind::Opencode | AgentKind::Kilo);
+    // Kilo listet über 400 Modelle: nicht alle auf einmal zeichnen
+    let more = shown.len().saturating_sub(MAX_MODELS);
+    shown.truncate(MAX_MODELS);
+    let can_list = data::lists_models(sel.agent);
     let full = access == Some(true);
     let pick_model = {
         let sel = sel.clone();
         move |id: String| {
             let mut s = sel.clone();
+            s.effort = data::fit_effort(&s.effort, &data::efforts_of(s.agent, s.account_id, &id));
             s.model = id;
             onchange.call(s);
             query.set(String::new());
@@ -1233,7 +1244,6 @@ pub(crate) fn Picker(
             "flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/60"
         }
     };
-    let effort_name = model_label(sel.agent, &sel.model);
     rsx! {
         div { class: "relative",
             button {
@@ -1325,27 +1335,13 @@ pub(crate) fn Picker(
                                 if can_list {
                                     button {
                                         class: "grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground",
-                                        title: tr("Modelle vom CLI laden"),
+                                        title: tr("Modelle neu vom CLI laden"),
+                                        disabled: loading,
                                         onclick: {
-                                            let sel = sel.clone();
-                                            move |_| {
-                                                let kind = sel.agent;
-                                                let acc = sel.account_id;
-                                                loading.set(true);
-                                                spawn(async move {
-                                                    let url = match acc {
-                                                        Some(a) => format!("/agents/{}/models?account={a}", kind.key()),
-                                                        None => format!("/agents/{}/models", kind.key()),
-                                                    };
-                                                    match api::get::<ModelList>(&url).await {
-                                                        Ok(l) => cli_models.set(Some((kind, l.models))),
-                                                        Err(e) => toast_error(e),
-                                                    }
-                                                    loading.set(false);
-                                                });
-                                            }
+                                            let (kind, account) = (sel.agent, sel.account_id);
+                                            move |_| data::load_models(kind, account, true)
                                         },
-                                        if loading() {
+                                        if loading {
                                             icons::LoaderCircle { class: "size-3.5 animate-spin" }
                                         } else {
                                             icons::RefreshCw { class: "size-3.5" }
@@ -1393,6 +1389,9 @@ pub(crate) fn Picker(
                                         }
                                     }
                                 }
+                                if more > 0 {
+                                    p { class: "px-2 py-2 text-xs text-muted-foreground", {trf("… und {0} weitere – tippe, um zu suchen", &[&more])} }
+                                }
                                 if let Some(c) = custom.clone() {
                                     button {
                                         class: row(false),
@@ -1408,14 +1407,14 @@ pub(crate) fn Picker(
                             }
                         }
                         // Denk-Stufe
-                        if let Some(c) = current.clone().filter(|c| !c.efforts.is_empty()) {
-                            div { class: "flex w-36 shrink-0 flex-col border-l",
-                                div { class: "flex h-10 shrink-0 items-center gap-2 border-b px-3 text-xs",
-                                    span { class: "flex-1 font-medium text-muted-foreground", {tr("Denk-Stufe")} }
-                                    span { class: "min-w-0 truncate text-[11px] text-muted-foreground/80", "{effort_name}" }
+                        if !efforts.is_empty() {
+                            div { class: "flex w-32 shrink-0 flex-col border-l sm:w-36",
+                                div { class: "flex h-10 shrink-0 items-center gap-1.5 border-b px-3 text-xs font-medium text-muted-foreground",
+                                    icons::Brain { class: "size-3.5 shrink-0" }
+                                    span { class: "truncate", {tr("Denk-Stufe")} }
                                 }
                                 div { class: "min-h-0 flex-1 overflow-y-auto p-1",
-                                    for e in std::iter::once(String::new()).chain(c.efforts.iter().cloned()) {
+                                    for e in std::iter::once(String::new()).chain(efforts.iter().cloned()) {
                                         button {
                                             key: "{e}",
                                             class: row(e == sel.effort),

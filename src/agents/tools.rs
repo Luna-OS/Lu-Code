@@ -215,11 +215,8 @@ async fn info(state: &AppState, def: &ToolDef) -> ToolInfo {
 /// `GET /tools` – CLIs und Docker mit Version und Herkunft.
 #[get("/tools")]
 async fn list(state: &State<AppState>, _user: CurrentUser) -> Json<Vec<ToolInfo>> {
-    let mut out = Vec::new();
-    for d in defs() {
-        out.push(info(state, &d).await);
-    }
-    Json(out)
+    let defs: Vec<ToolDef> = defs().into_iter().collect();
+    Json(futures::future::join_all(defs.iter().map(|d| info(state, d))).await)
 }
 
 /// `GET /tools/latest` – neueste Versionen (npm bzw. download.docker.com).

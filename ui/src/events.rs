@@ -4,6 +4,7 @@
 //! verbindet der Browser selbst neu.
 
 use crate::state;
+use dioxus::core::Runtime;
 use dioxus::prelude::*;
 use crate::i18n::{tr, trf};
 use lucode_shared::{HubEvent, ThreadStatus, ThreadSummary};
@@ -21,10 +22,13 @@ pub fn connect() {
         return;
     }
     let Ok(source) = web_sys::EventSource::new("/api/v1/events") else { return };
+    // Ereignisse kommen vom Browser, ausserhalb jeder Komponente: im Wurzel-Scope verarbeiten,
+    // sonst bricht alles ab, was dabei einen Hintergrund-Auftrag startet
+    let rt = Runtime::current();
     let handler = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
         if let Some(text) = e.data().as_string() {
             if let Ok(ev) = serde_json::from_str::<HubEvent>(&text) {
-                apply(ev);
+                rt.in_scope(ScopeId::ROOT, || apply(ev));
             }
         }
     });

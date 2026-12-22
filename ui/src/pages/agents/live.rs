@@ -27,7 +27,7 @@ use crate::state::{self, MESSAGES, THREADS};
 use crate::util;
 use crate::Route;
 use dioxus::prelude::*;
-use lucode_shared::agents::{EditDiff, QuestionData, SubagentsData};
+use lucode_shared::agents::{EditDiff, SubagentsData};
 use serde::Deserialize;
 use lucode_shared::{Message, ThreadStatus, ThreadSummary};
 use std::collections::BTreeMap;
@@ -286,7 +286,7 @@ pub fn activity(msgs: &[Message]) -> Option<String> {
 
 /// Offene Rückfrage am Ende des Verlaufs?
 fn open_question(msgs: &[Message]) -> bool {
-    msgs.iter().rev().take(30).any(|m| m.role == "question" && serde_json::from_value::<QuestionData>(m.data.clone()).is_ok_and(|d| d.answer.is_none() && !d.expired))
+    super::inbox::last_open(msgs).is_some()
 }
 
 /// Was eine Kachel aus dem Verlauf ihres Threads zeigt.

@@ -1323,6 +1323,8 @@ impl Writer {
                     _ => None,
                 };
                 self.pre.remove(&id);
+                // Meldungen nennen Dateien mit vollem Pfad: wie überall im Chat relativ zeigen
+                let output = if error { super::parse::short_paths(&output, &self.workdirs) } else { output };
                 if let Some((m, call)) = self.tools.get_mut(&id) {
                     call.output = clip(&super::parse::strip_ansi(&output), 6000);
                     call.status = if error { "error".into() } else { "ok".into() };

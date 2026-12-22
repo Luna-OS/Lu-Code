@@ -2,6 +2,7 @@
 //! Dropdown Menu, Toast), der Zustand liegt hier in Dioxus-Signalen statt in eingeschleustem
 //! JavaScript. Ersetzt überall die Browser-Popups (`confirm`, `alert`, `prompt`).
 
+use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use futures_channel::oneshot;
 use std::cell::RefCell;
@@ -176,6 +177,9 @@ static NEXT: GlobalSignal<u64> = Signal::global(|| 0);
 /// Dauer der Ausblende-Animation (muss zu `toast-out` in tailwind.css passen).
 const LEAVE_MS: u32 = 220;
 
+/// Zeitgeber laufen im Wurzel-Scope: Meldungen kommen auch aus Live-Ereignissen (ausserhalb jeder
+/// Komponente – `spawn` riss dort die ganze Oberfläche mit, z. B. wenn ein Agent in einem anderen
+/// Thread fertig wurde), und die Seite, die eine Meldung zeigt, kann vorher verschwinden.
 fn push(text: String, error: bool) {
     let id = {
         let mut n = NEXT.write();
@@ -183,7 +187,7 @@ fn push(text: String, error: bool) {
         *n
     };
     TOASTS.write().push(Toast { id, text, error, leaving: false });
-    spawn(async move {
+    spawn_forever(async move {
         gloo_timers::future::TimeoutFuture::new(if error { 7000 } else { 3500 }).await;
         dismiss(id);
     });
@@ -197,7 +201,7 @@ fn dismiss(id: u64) {
         found = true;
     }
     if found {
-        spawn(async move {
+        spawn_forever(async move {
             gloo_timers::future::TimeoutFuture::new(LEAVE_MS).await;
             TOASTS.write().retain(|t| t.id != id);
         });

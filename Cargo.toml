@@ -17,12 +17,13 @@ path = "src/main.rs"
 # Gemeinsam mit der Oberfläche: alle JSON-Formen der API
 lucode-shared = { path = "shared" }
 
-# Web
-rocket = { version = "=0.5.1", features = ["secrets", "json"] }
-# Rocket 0.5.1 verlangt nur "^0.5.1" für diese beiden – ohne feste Version zieht
-# Cargo 0.5.2 (hyper 1.x), und Rocket 0.5.1 lässt sich nicht mehr übersetzen.
-rocket_http = "=0.5.1"
-rocket_codegen = "=0.5.1"
+# Web. Ohne HTTP/2 (Vorgabe von Rocket): Browser sprechen es nur über HTTPS, und das macht ein Proxy
+# davor – h2 0.3 hat dagegen eine offene Lücke (RUSTSEC-2026-0258)
+rocket = { version = "=0.5.4", default-features = false, features = ["secrets", "json"] }
+# Rocket verlangt für diese beiden nur "^0.5.x" – alle drei immer gemeinsam anheben, gemischte
+# Versionen lassen sich nicht übersetzen (0.5.1 mit 0.5.2 zum Beispiel).
+rocket_http = "=0.5.4"
+rocket_codegen = "=0.5.4"
 
 # Datenbank: eine SQLite-Datei (Benutzer, Konten, Projekte, Threads, Nachrichten)
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "json"] }
@@ -58,7 +59,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 
 # Bereich workspace
-# Vorschau-Proxy (eigener HTTP-Server auf preview_port, inkl. WebSocket) – dieselbe hyper-Version wie Rocket 0.5
+# Vorschau-Proxy (eigener HTTP-Server auf preview_port, inkl. WebSocket). Bewusst eigenständig: Rocket nutzt inzwischen hyper 1
 hyper = { version = "0.14", default-features = false, features = ["server", "client", "http1", "tcp", "runtime", "stream"] }
 
 # Bereich agents

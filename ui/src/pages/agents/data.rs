@@ -4,9 +4,10 @@
 use crate::api;
 use crate::i18n::{tr, trf};
 use dioxus::prelude::*;
-use lucode_shared::agents::{AgentInfo, Skill};
+use lucode_shared::agents::{AgentInfo, ModelList, ModelOption, Skill};
 use lucode_shared::{AgentKind, ThreadSummary};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// Agent-Arten mit Konten (`GET /agents`), `None` = noch nicht geladen.
 pub static AGENTS: GlobalSignal<Option<Vec<AgentInfo>>> = Signal::global(|| None);
@@ -75,13 +76,86 @@ pub fn info(kind: AgentKind) -> Option<AgentInfo> {
     AGENTS.read().as_ref().and_then(|l| l.iter().find(|a| a.kind == kind).cloned())
 }
 
-/// Modell zum Anzeigen: Name aus den Vorschlägen, sonst die ID; leer = „Standard“.
+/// Modell-Listen, wie die CLIs sie melden, je Agent und Konto (`GET /agents/<art>/models`).
+static MODELS: GlobalSignal<HashMap<(AgentKind, Option<i64>), ModelList>> = Signal::global(HashMap::new);
+/// Listen, die gerade geladen werden.
+static LOADING_MODELS: GlobalSignal<HashSet<(AgentKind, Option<i64>)>> = Signal::global(HashSet::new);
+
+/// Agenten, deren CLI seine Modelle selbst auflistet (Claude Code kann das nicht).
+pub fn lists_models(kind: AgentKind) -> bool {
+    kind != AgentKind::Claude
+}
+
+pub fn loading_models(kind: AgentKind, account: Option<i64>) -> bool {
+    LOADING_MODELS.read().contains(&(kind, account))
+}
+
+/// Modelle vom CLI holen – einmal je Agent und Konto, mit `refresh` neu. Im Wurzel-Scope: die
+/// Auswahl kann zugehen, bevor das CLI geantwortet hat.
+pub fn load_models(kind: AgentKind, account: Option<i64>, refresh: bool) {
+    let key = (kind, account);
+    if !lists_models(kind) || LOADING_MODELS.peek().contains(&key) || (!refresh && MODELS.peek().contains_key(&key)) {
+        return;
+    }
+    LOADING_MODELS.write().insert(key);
+    dioxus::core::spawn_forever(async move {
+        let mut url = format!("/agents/{}/models?refresh={refresh}", kind.key());
+        if let Some(a) = account {
+            url.push_str(&format!("&account={a}"));
+        }
+        match api::get::<ModelList>(&url).await {
+            Ok(l) => {
+                MODELS.write().insert(key, l);
+            }
+            // Von selbst geladen: die Vorschläge von luCode reichen
+            Err(e) if refresh => crate::components::overlay::toast_error(e),
+            Err(_) => {}
+        }
+        LOADING_MODELS.write().remove(&key);
+    });
+}
+
+/// Modelle zur Auswahl: vom CLI, solange es noch nicht geantwortet hat die Vorschläge.
+pub fn models_of(kind: AgentKind, account: Option<i64>) -> Vec<ModelOption> {
+    if let Some(l) = MODELS.read().get(&(kind, account)).filter(|l| !l.models.is_empty()) {
+        return l.models.clone();
+    }
+    info(kind).map(|i| i.models).unwrap_or_default()
+}
+
+/// Denk-Stufen für ein Modell. Ohne Modell („Standard“) nur, was jedes Modell des Agenten kann.
+pub fn efforts_of(kind: AgentKind, account: Option<i64>, model: &str) -> Vec<String> {
+    let all = info(kind).map(|i| i.efforts).unwrap_or_default();
+    let models = models_of(kind, account);
+    if model.is_empty() {
+        return all.into_iter().filter(|e| models.iter().all(|m| m.efforts.is_empty() || m.efforts.contains(e))).collect();
+    }
+    match models.into_iter().find(|m| m.id == model) {
+        Some(m) if !m.efforts.is_empty() => m.efforts,
+        _ => all,
+    }
+}
+
+/// Stufe für ein anderes Modell: dieselbe, sonst die höchste darunter, die es kennt.
+pub fn fit_effort(effort: &str, allowed: &[String]) -> String {
+    const ORDER: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+    let rank = |e: &str| ORDER.iter().position(|o| *o == e);
+    if effort.is_empty() || allowed.iter().any(|e| e == effort) {
+        return effort.to_string();
+    }
+    let Some(want) = rank(effort) else { return String::new() };
+    allowed.iter().filter(|e| rank(e).is_some_and(|r| r < want)).max_by_key(|e| rank(e)).cloned().unwrap_or_default()
+}
+
+/// Modell zum Anzeigen: Name aus den Listen, sonst die ID; leer = „Standard“.
 pub fn model_label(kind: AgentKind, id: &str) -> String {
     if id.is_empty() {
         return tr("Standard");
     }
+    let named = |l: &[ModelOption]| l.iter().find(|m| m.id == id).map(|m| tr(&m.label));
     info(kind)
-        .and_then(|i| i.models.iter().find(|m| m.id == id).map(|m| tr(&m.label)))
+        .and_then(|i| named(&i.models))
+        .or_else(|| MODELS.read().iter().filter(|((k, _), _)| *k == kind).find_map(|(_, l)| named(&l.models)))
         .unwrap_or_else(|| id.to_string())
 }
 
@@ -93,6 +167,7 @@ pub fn effort_label(e: &str) -> String {
         "high" => tr("Hoch"),
         "xhigh" => tr("Extra hoch"),
         "max" => tr("Max"),
+        "ultra" => tr("Ultra"),
         _ => String::new(),
     }
 }
@@ -182,4 +257,21 @@ impl Selection {
 /// Text „1 Subagent“ / „4 Subagenten“.
 pub fn subagents_text(n: usize) -> String {
     if n == 1 { tr("1 Subagent") } else { trf("{0} Subagenten", &[&n]) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_effort;
+
+    #[test]
+    fn effort_for_another_model() {
+        let l = |e: &[&str]| e.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        assert_eq!(fit_effort("high", &l(&["low", "high"])), "high");
+        // Codex: „Ultra“ und „Max“ kennen nur manche Modelle
+        assert_eq!(fit_effort("ultra", &l(&["low", "medium", "high", "xhigh"])), "xhigh");
+        assert_eq!(fit_effort("ultra", &l(&["low", "xhigh", "max"])), "max");
+        assert_eq!(fit_effort("low", &l(&["medium", "high"])), "");
+        assert_eq!(fit_effort("", &l(&["medium"])), "");
+        assert_eq!(fit_effort("max", &[]), "");
+    }
 }

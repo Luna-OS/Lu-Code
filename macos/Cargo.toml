@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 # Der Server läuft im selben Prozess (Bibliothek aus dem Hauptprojekt, Oberfläche eingebettet)
 lucode = { path = ".." }
-rocket = { version = "=0.5.1", features = ["secrets", "json"] }
+rocket = { version = "=0.5.4", default-features = false, features = ["secrets", "json"] }
 
 # Natives Fenster, WKWebView und Menüleiste
 tao = "0.37"
