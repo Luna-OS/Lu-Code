@@ -25,6 +25,17 @@ fn list_args(kind: AgentKind) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Modell für den Aufruf: Die Modelle des früheren Grok-CLIs kennt das offizielle nicht und bricht
+/// damit ab. Sie können noch aus einer Auswahl im Browser oder einer KI-Kette kommen (Threads,
+/// Konten und Bots stellt `1004_grok_models.sql` um) – dann gilt die Vorgabe des CLIs.
+pub fn current(kind: AgentKind, model: &str) -> &str {
+    const OLD_GROK: [&str; 3] = ["grok-code-fast-1", "grok-4-1-fast-reasoning", "grok-4-latest"];
+    if kind == AgentKind::Grok && OLD_GROK.contains(&model) {
+        return "";
+    }
+    model
+}
+
 /// Modelle einer Agent-Art für ein Konto; `refresh` fragt das CLI in jedem Fall neu.
 pub async fn list(state: &AppState, kind: AgentKind, acc: Option<&accounts::AccountRow>, refresh: bool) -> ModelList {
     let s = spec(kind);

@@ -396,7 +396,7 @@ async fn open_cli(state: &State<AppState>, user: CurrentUser, id: i64, body: Jso
 /// im Chat (ohne Rückfragen; „Nur lesen“: das CLI fragt bzw. lehnt Schreiben ab).
 fn cli_args(kind: AgentKind, t: &threads::ThreadRow) -> (Vec<String>, Vec<(String, String)>) {
     let session = (spec(kind).supports_resume && !t.provider_session_id.is_empty()).then(|| t.provider_session_id.clone());
-    let model = (!t.model.is_empty()).then(|| t.model.clone());
+    let model = Some(super::models::current(kind, &t.model)).filter(|m| !m.is_empty()).map(String::from);
     let mut args: Vec<String> = Vec::new();
     let mut env = Vec::new();
     match kind {

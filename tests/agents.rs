@@ -411,11 +411,13 @@ async fn grok_run_and_resume() {
     assert!(args.contains(&format!("--resume\n{}\n", d.session_id)), "{args}");
     assert_eq!(std::fs::read_to_string(h.join("last-prompt")).unwrap(), "weiter");
 
-    // Nur lesen: feste Liste von Werkzeugen, keine MCP-Aufrufe, kein Zugang zu luCode
-    let r: ThreadSummary = post(&t, &anna, "/api/v1/threads", j!({"prompt": "Was macht das?", "agent": "grok", "readOnly": true})).await;
+    // Nur lesen: feste Liste von Werkzeugen, keine MCP-Aufrufe, kein Zugang zu luCode. Ein Modell des
+    // früheren Grok-CLIs (aus einer alten Auswahl) geht nicht mit
+    let r: ThreadSummary = post(&t, &anna, "/api/v1/threads", j!({"prompt": "Was macht das?", "agent": "grok", "model": "grok-code-fast-1", "readOnly": true})).await;
     settle(&t, &anna, r.id).await;
     let args = std::fs::read_to_string(h.join("last-args")).unwrap();
     assert!(args.contains("--tools\nread_file,grep,list_dir,web_search,web_fetch\n--deny\nMCPTool\n") && !args.contains("bypass") && !args.contains("--trust"), "{args}");
+    assert!(!args.contains("-m\n"), "{args}");
     let env = std::fs::read_to_string(h.join("last-env")).unwrap();
     assert!(!env.contains("LUCODE_MCP_TOKEN"));
 }

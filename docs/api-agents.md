@@ -9,7 +9,7 @@ Jeder Thread, jedes Konto und jedes Terminal gehört einem Benutzer – fremde g
 | Methode | Pfad | Antwort |
 |---|---|---|
 | GET | `/agents` | `AgentInfo[]` – Programm, npm-Paket, Version, Modelle, Stufen, Anmeldearten, Login-Befehl, Konten |
-| GET | `/agents/<kind>/models?account=` | `ModelList` – Codex (`codex debug models`), OpenCode/Kilo (`… models`) vom CLI, sonst Vorschläge |
+| GET | `/agents/<kind>/models?account=&refresh=` | `ModelList` – vom CLI selbst (Codex `debug models`, Gemini, OpenCode, Kilo und Grok `models`; 30 Minuten gespeichert, `refresh=true` fragt neu), bei Claude Code und ohne CLI die Vorschläge. `ModelOption.efforts`: Denk-Stufen dieses Modells (leer = die des Agenten) |
 
 ## Werkzeuge
 
@@ -85,7 +85,8 @@ gestreamte Nachrichten (gleiche ID ersetzt), `MessagesRemoved` (zurückgezogen),
 **Nur lesen** (`NewThread.readOnly`): kein eigener Worktree, keine MCP-Server, keine Subagenten.
 Claude Code ohne `bypassPermissions`, nur Lese-/Suchwerkzeuge und lesende git-Befehle; Codex mit
 `sandbox_mode="read-only"`; Gemini ohne `--yolo` (nur lesende Werkzeuge); OpenCode/Kilo mit
-`permission.edit/bash = deny`; Grok nur über den Systemhinweis.
+`permission.edit/bash = deny`; Grok mit `--permission-mode default`,
+fester Liste lesender Werkzeuge (`--tools`) und gesperrten MCP-Aufrufen.
 
 **Rate-Limit**: Scheitert ein Lauf an einem Rate-/Nutzungslimit, setzt luCode `resumeAt` (aus der
 Meldung, den Limits des Kontos oder 5/10/20/40/60 Minuten) und startet dann einen Lauf mit „continue“
@@ -99,6 +100,10 @@ Bitte weiterzumachen; sonst geht die ursprüngliche Nachricht samt Anhängen noc
 ersetzt die Systemnachricht `SystemData { kind: "retry", attempt, attempts, resetsAt, detail }` die
 Meldung des CLIs; Stopp und Zwischenruf beenden das Warten. Claude Code bekommt außerdem
 `API_TIMEOUT_MS=1800000` (Vorgabe des CLIs: 10 Minuten je Anfrage).
+
+**Verlorene Sitzung**: Kennt das CLI die gespeicherte Sitzung nicht mehr (aufgeräumt, anderes Home,
+neue Hauptversion), beginnt derselbe Lauf einmal neu ohne sie und bekommt den Verlauf aus luCode mit;
+im Chat steht dafür ein kurzer Hinweis (`SystemData { kind: "notice" }`).
 
 Status: `working` während des Laufs (auch in der Warteschlange), `waiting` solange der Agent auf
 Subagenten wartet, danach `done` (ungelesen) bzw. `error`; gestoppt → `idle`.
@@ -130,7 +135,7 @@ Subagenten wartet, danach `done` (ungelesen) bzw. `error`; gestoppt → `idle`.
 | POST | `/terminals/<id>/input` | `TerminalInput` {data} |
 | POST | `/terminals/<id>/resize` | `TerminalSize` {cols, rows} |
 | DELETE | `/terminals/<id>` | |
-| POST | `/threads/<id>/cli` | `TerminalSize` {cols, rows} → `TerminalInfo` – das CLI des Agenten selbst (natives CLI statt des Chats) im Arbeitsordner des Threads, mit dessen Konto und Modell, setzt die Sitzung fort (`--resume`, `codex resume`, `-s` …; Grok: neue Sitzung); ohne Rückfragen wie im Chat, bei „Nur lesen“ fragt das CLI. Ein laufendes CLI des Threads kommt zurück (es läuft weiter, während die Oberfläche den Chat zeigt); höchstens 4 je Benutzer, ältere werden geschlossen; `409`, solange ein Lauf arbeitet. Startet ein Lauf, schliesst der Server das CLI mit Exit-Code `-2` (nur ein Programm schreibt in die Sitzung) – die Oberfläche startet es danach neu |
+| POST | `/threads/<id>/cli` | `TerminalSize` {cols, rows} → `TerminalInfo` – das CLI des Agenten selbst (natives CLI statt des Chats) im Arbeitsordner des Threads, mit dessen Konto und Modell, setzt die Sitzung fort (`--resume`, `codex resume`, `-s` …); ohne Rückfragen wie im Chat, bei „Nur lesen“ fragt das CLI. Ein laufendes CLI des Threads kommt zurück (es läuft weiter, während die Oberfläche den Chat zeigt); höchstens 4 je Benutzer, ältere werden geschlossen; `409`, solange ein Lauf arbeitet. Startet ein Lauf, schliesst der Server das CLI mit Exit-Code `-2` (nur ein Programm schreibt in die Sitzung) – die Oberfläche startet es danach neu |
 
 ## MCP-Server `POST /mcp`
 
@@ -165,4 +170,4 @@ bzw. `github_find`/`github_call`):
 | Gemini CLI | `--output-format stream-json --yolo --skip-trust [-m] [--resume <id>] -p <prompt>` | `mcpServers` in `<home>/.gemini/settings.json` mit `$LUCODE_MCP_URL`/`$LUCODE_MCP_TOKEN` |
 | OpenCode | `run --format json --auto [-m anbieter/modell] [--variant] [-s <id>] [-f datei] -- <prompt>` | `OPENCODE_CONFIG_CONTENT` (`mcp.<name>` remote) |
 | Kilo Code | wie OpenCode (`kilo run …`) | `KILO_CONFIG_CONTENT` |
-| Grok CLI | `-p <prompt> -d <ordner> [-m]` (keine Sitzungen: Verlauf im Prompt) | `.grok/settings.json` im Arbeitsordner (nur wenn frei, in `.git/info/exclude`) |
+| Grok CLI (xAI) | `--prompt-file <lauf>/prompt.md --output-format streaming-messages-json --include-partial-messages --permission-mode bypassPermissions --trust [-m] [--effort] [--resume <id>] --rules=…` | `[mcp_servers.<name>]` in `<home>/.grok/config.toml` (`GROK_HOME`), Token über `${LUCODE_MCP_TOKEN}` |

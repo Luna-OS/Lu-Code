@@ -373,6 +373,12 @@ impl Job {
         if let Some(sid) = &w.session {
             sqlx::query("UPDATE threads SET provider_session_id = ? WHERE id = ?").bind(sid).bind(self.thread_id).execute(&state.db).await?;
         }
+        // Rate-Limit: erst das Weitermachen planen (fragt evtl. die Limits des Kontos ab), dann den
+        // Status setzen – sonst steht der Thread solange als „Fehler“ statt als „Pause“ da
+        let planned = match &outcome {
+            Outcome::Failed(e) => super::resume::after_failure(state, self.thread_id, self.run_id, e).await,
+            _ => Ok(()),
+        };
         sqlx::query("UPDATE threads SET status = ?, unread = ?, updated_at = ?, last_activity_at = ? WHERE id = ?")
             .bind(thread_status.key())
             .bind(unread)
@@ -381,8 +387,8 @@ impl Job {
             .bind(self.thread_id)
             .execute(&state.db)
             .await?;
+        planned?;
         match &outcome {
-            Outcome::Failed(e) => super::resume::after_failure(state, self.thread_id, self.run_id, e).await?,
             Outcome::Done => {
                 sqlx::query("UPDATE threads SET resume_attempts = 0 WHERE id = ?").bind(self.thread_id).execute(&state.db).await?;
                 // Fertig und nichts mehr in der Warteschlange: Subagenten werden nicht mehr gebraucht
@@ -392,7 +398,7 @@ impl Job {
                 let t = threads::row(state, self.thread_id).await?;
                 super::subagents::close_if_orphaned(state, &t).await?;
             }
-            Outcome::Stopped | Outcome::Interrupted => {}
+            Outcome::Failed(_) | Outcome::Stopped | Outcome::Interrupted => {}
         }
         Ok(())
     }
@@ -1924,8 +1930,9 @@ async fn invocation(state: &AppState, ctx: &Ctx<'_>) -> AppResult<Invocation> {
                 // über lucode ask_user (das eingebaute Werkzeug hätte hier niemanden zum Fragen)
                 args.extend(["--permission-mode", "bypassPermissions", "--trust", "--disallowed-tools", "ask_user_question"].map(String::from));
             }
-            if !t.model.is_empty() {
-                args.extend(["-m".into(), t.model.clone()]);
+            let model = super::models::current(AgentKind::Grok, &t.model);
+            if !model.is_empty() {
+                args.extend(["-m".into(), model.into()]);
             }
             if let Some(e) = effort {
                 args.extend(["--effort".into(), e.into()]);

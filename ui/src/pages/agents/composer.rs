@@ -1315,7 +1315,13 @@ pub(crate) fn Picker(
                                     placeholder: tr("Modelle suchen …"),
                                     autofocus: true,
                                     value: "{query}",
-                                    oninput: move |e| query.set(e.value()),
+                                    oninput: move |e| {
+                                        query.set(e.value());
+                                        // Bester Treffer steht oben – auch wenn vorher weit gescrollt war
+                                        if let Some(l) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("model-list")) {
+                                            l.set_scroll_top(0);
+                                        }
+                                    },
                                     onkeydown: {
                                         let shown = shown.clone();
                                         let custom = custom.clone();
@@ -1349,7 +1355,7 @@ pub(crate) fn Picker(
                                     }
                                 }
                             }
-                            div { class: "min-h-0 flex-1 overflow-y-auto p-1",
+                            div { id: "model-list", class: "min-h-0 flex-1 overflow-y-auto p-1",
                                 if let Some(c) = current.clone() {
                                     if c.accounts.is_empty() {
                                         div { class: "p-1", Callout { text: trf("Für {0} ist noch kein Konto eingerichtet.", &[&c.name]) } }
