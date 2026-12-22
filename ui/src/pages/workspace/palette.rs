@@ -228,7 +228,7 @@ fn Body() -> Element {
         }
     };
     let chosen = entries.get(sel).map(|e| e.go.clone());
-    let short = util::keys("Strg+K");
+    let short = util::keys("⌘K");
     rsx! {
         div { class: "fixed inset-0 z-[70] bg-black/45", onclick: move |_| *PALETTE.write() = false }
         div {

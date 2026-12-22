@@ -1782,7 +1782,7 @@ fn TopBar() -> Element {
                 // Befehlspalette: Suche über alle Chats und Befehle (auch Strg+K / ⌘K)
                 button {
                     class: TOP_BTN,
-                    title: trf("Suchen und Befehle ({0})", &[&util::keys("Strg+K")]),
+                    title: trf("Suchen und Befehle ({0})", &[&util::keys("⌘K")]),
                     onclick: move |_| *super::palette::PALETTE.write() = true,
                     icons::Search {}
                 }

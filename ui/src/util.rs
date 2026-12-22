@@ -387,7 +387,9 @@ pub fn keys(s: &str) -> String {
     if is_mac() {
         return s.to_string();
     }
-    s.replace("⇧⌘", "Strg+Umschalt+").replace('⌘', "Strg+")
+    use crate::i18n::tr;
+    let ctrl = tr("Strg");
+    s.replace("⇧⌘", &format!("{ctrl}+{}+", tr("Umschalt"))).replace('⌘', &format!("{ctrl}+"))
 }
 
 /// Läuft die Oberfläche in der App (nicht im Browser)?
