@@ -1,8 +1,8 @@
 //! Agent-Arten: Programm, npm-Paket, Modelle, Denk-Stufen, Anmeldearten und Anmeldebefehl je
 //! CLI. `GET /agents` liefert das mit Installations- und Kontostatus, `GET /agents/<kind>/models`
-//! die Modelle (bei Codex, OpenCode und Kilo vom CLI selbst gelistet).
+//! die Modelle (wenn möglich vom CLI selbst gelistet, siehe [`super::models`]).
 
-use super::{accounts, tools};
+use super::{accounts, models, tools};
 use crate::auth::CurrentUser;
 use crate::error::{AppError, AppResult};
 use crate::AppState;
@@ -10,10 +10,9 @@ use lucode_shared::agents::{AgentInfo, AuthKindInfo, ModelList, ModelOption};
 use lucode_shared::AgentKind;
 use rocket::serde::json::Json;
 use rocket::{get, routes, Route, State};
-use std::time::Duration;
 
 pub fn routes() -> Vec<Route> {
-    routes![list, models]
+    routes![list, list_models]
 }
 
 /// Anmeldeart einer Agent-Art.
@@ -55,15 +54,17 @@ pub static SPECS: [Spec; 6] = [
         programs: &["claude"],
         package: "@anthropic-ai/claude-code",
         models: &[
-            ("claude-opus-5-5", "Opus 5.5"),
+            ("claude-opus-5-6", "Opus 5.6"),
             ("claude-fable-5-2", "Fable 5.2"),
-            ("claude-sonnet-5-5", "Sonnet 5.5"),
+            ("claude-sonnet-5-6", "Sonnet 5.6"),
             ("claude-haiku-5-5", "Haiku 5.5"),
+            ("claude-opus-5-5", "Opus 5.5"),
+            ("claude-sonnet-5-5", "Sonnet 5.5"),
             // Kurznamen des CLIs: immer das jeweils neueste Modell der Reihe
-            ("opus", "Opus"),
-            ("fable", "Fable"),
-            ("sonnet", "Sonnet"),
-            ("haiku", "Haiku"),
+            ("opus", "Opus (neuestes)"),
+            ("fable", "Fable (neuestes)"),
+            ("sonnet", "Sonnet (neuestes)"),
+            ("haiku", "Haiku (neuestes)"),
         ],
         // Claude Code kennt zwischen „high“ und „max“ noch „xhigh“ (Extra hoch)
         efforts: &["low", "medium", "high", "xhigh", "max"],
@@ -96,15 +97,18 @@ pub static SPECS: [Spec; 6] = [
         programs: &["codex"],
         package: "@openai/codex",
         models: &[
-            ("gpt-6.1-sol", "GPT-6.1 Sol"),
-            ("gpt-6-astra", "GPT-6 Astra"),
-            ("gpt-6-sol", "GPT-6 Sol"),
-            ("gpt-6-luna", "GPT-6 Luna"),
+            ("gpt-6.3-astra", "GPT-6.3 Astra"),
+            ("gpt-6.2-sol", "GPT-6.2 Sol"),
+            ("gpt-6.2-astra", "GPT-6.2 Astra"),
             ("gpt-6.1-terra", "GPT-6.1 Terra"),
+            ("gpt-6.1-sol", "GPT-6.1 Sol"),
+            ("gpt-6-luna", "GPT-6 Luna"),
             ("gpt-5.6-sol", "GPT-5.6 Sol"),
             ("gpt-5.5", "GPT-5.5"),
         ],
-        efforts: &["low", "medium", "high", "max"],
+        // „max“ und „ultra“ hat nicht jedes Modell: Auswahl und Lauf richten sich nach der Liste
+        // des CLIs (`models::codex_effort`)
+        efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
         auth: &[
             AuthSpec {
                 key: "login",
@@ -132,14 +136,12 @@ pub static SPECS: [Spec; 6] = [
             ("pro", "Pro"),
             ("flash", "Flash"),
             ("flash-lite", "Flash Lite"),
-            // Namen, wie sie die Gemini-CLI 0.68 kennt; „Pro“, „Flash“ und „Flash Lite“ oben wählt
+            // Namen, wie sie die Gemini-CLI 0.74 kennt; „Pro“, „Flash“ und „Flash Lite“ oben wählt
             // die CLI selbst passend zum Konto (auch neuere Stufen, sobald das Konto sie hat)
-            ("gemini-3.1-pro-preview", "Gemini 3.1 Pro (Vorschau)"),
-            ("gemini-3-pro-preview", "Gemini 3 Pro (Vorschau)"),
-            ("gemini-3-flash-preview", "Gemini 3 Flash (Vorschau)"),
+            ("gemini-3.1-pro-preview", "Gemini 3.1 Pro (Preview)"),
+            ("gemini-3.5-flash", "Gemini 3.5 Flash"),
+            ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite"),
             ("gemini-2.5-pro", "Gemini 2.5 Pro"),
-            ("gemini-2.5-flash", "Gemini 2.5 Flash"),
-            ("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite"),
         ],
         efforts: &[],
         auth: &[
@@ -166,11 +168,14 @@ pub static SPECS: [Spec; 6] = [
         package: "opencode-ai",
         models: &[
             ("opencode/big-pickle", "Big Pickle (OpenCode Zen)"),
-            ("anthropic/claude-opus-5-5", "Claude Opus 5.5"),
-            ("openai/gpt-6.1-sol", "GPT-6.1 Sol"),
-            ("google/gemini-3-pro-preview", "Gemini 3 Pro"),
+            ("anthropic/claude-opus-5-6", "Claude Opus 5.6"),
+            ("anthropic/claude-sonnet-5-6", "Claude Sonnet 5.6"),
+            ("openai/gpt-6.3-astra", "GPT-6.3 Astra"),
+            ("openai/gpt-6.2-sol", "GPT-6.2 Sol"),
+            ("google/gemini-3.8-flash", "Gemini 3.8 Flash"),
+            ("xai/grok-4.7", "Grok 4.7"),
         ],
-        efforts: &["low", "medium", "high", "max"],
+        efforts: &["low", "medium", "high", "xhigh", "max"],
         auth: &[
             AuthSpec {
                 key: "login",
@@ -195,12 +200,19 @@ pub static SPECS: [Spec; 6] = [
         package: "@kilocode/cli",
         models: &[
             ("kilo/~anthropic/claude-opus-latest", "Claude Opus (Kilo)"),
+            ("kilo/~anthropic/claude-fable-latest", "Claude Fable (Kilo)"),
             ("kilo/~anthropic/claude-sonnet-latest", "Claude Sonnet (Kilo)"),
+            ("kilo/~anthropic/claude-haiku-latest", "Claude Haiku (Kilo)"),
+            ("kilo/~openai/gpt-astra-latest", "GPT Astra (Kilo)"),
             ("kilo/~openai/gpt-sol-latest", "GPT Sol (Kilo)"),
             ("kilo/~google/gemini-pro-latest", "Gemini Pro (Kilo)"),
+            ("kilo/~google/gemini-flash-latest", "Gemini Flash (Kilo)"),
             ("kilo/~x-ai/grok-latest", "Grok (Kilo)"),
+            ("kilo/~moonshotai/kimi-latest", "Kimi (Kilo)"),
+            ("kilo/~z-ai/glm-latest", "GLM (Kilo)"),
+            ("kilo/~deepseek/deepseek-pro-latest", "DeepSeek Pro (Kilo)"),
         ],
-        efforts: &["low", "medium", "high", "max"],
+        efforts: &["low", "medium", "high", "xhigh", "max"],
         auth: &[
             AuthSpec {
                 key: "login",
@@ -222,22 +234,28 @@ pub static SPECS: [Spec; 6] = [
     Spec {
         kind: AgentKind::Grok,
         programs: &["grok"],
-        package: "@vibe-kit/grok-cli",
-        models: &[
-            ("grok-code-fast-1", "Grok Code Fast"),
-            ("grok-4-1-fast-reasoning", "Grok 4.1 Fast (Reasoning)"),
-            ("grok-4-latest", "Grok 4"),
+        // Das offizielle CLI von xAI (bis luCode 1.1.5: `@vibe-kit/grok-cli`, siehe `tools::GROK_OLD`)
+        package: "@xai-official/grok",
+        models: &[("grok-4.6", "Grok 4.6"), ("grok-4.5", "Grok 4.5")],
+        // Je Modell verschieden; das CLI übergeht eine Stufe, die ein Modell nicht hat
+        efforts: &["low", "medium", "high", "xhigh"],
+        auth: &[
+            AuthSpec {
+                key: "login",
+                label: "Grok-Konto (Anmeldung im CLI)",
+                env_vars: &[],
+                hint: "SuperGrok oder X Premium: Anmeldung mit Geräte-Code („grok login --device-auth“).",
+            },
+            AuthSpec {
+                key: "api_key",
+                label: "API-Schlüssel (xAI)",
+                env_vars: &["XAI_API_KEY"],
+                hint: "Schlüssel aus der xAI-Konsole (console.x.ai), Abrechnung nach Verbrauch.",
+            },
         ],
-        efforts: &[],
-        auth: &[AuthSpec {
-            key: "api_key",
-            label: "API-Schlüssel (xAI)",
-            env_vars: &["GROK_API_KEY"],
-            hint: "Schlüssel aus der xAI-Konsole.",
-        }],
-        login_command: "",
-        login_help: "",
-        supports_resume: false,
+        login_command: "grok login --device-auth",
+        login_help: "Öffne den angezeigten Link, melde dich mit deinem Grok-Konto an und bestätige den angezeigten Geräte-Code. Das Terminal meldet danach die erfolgreiche Anmeldung.",
+        supports_resume: true,
     },
 ];
 
@@ -272,7 +290,7 @@ impl Spec {
     }
 
     pub fn builtin_models(&self) -> Vec<ModelOption> {
-        self.models.iter().map(|(id, label)| ModelOption { id: id.to_string(), label: label.to_string() }).collect()
+        self.models.iter().map(|(id, label)| ModelOption { id: id.to_string(), label: label.to_string(), efforts: Vec::new() }).collect()
     }
 }
 
@@ -307,80 +325,14 @@ async fn list(state: &State<AppState>, user: CurrentUser) -> AppResult<Json<Vec<
     Ok(Json(out))
 }
 
-/// `GET /agents/<kind>/models?account=` – Modelle; Codex, OpenCode und Kilo listen sie selbst
-/// (lokal, ohne kostenpflichtige Aufrufe), sonst die Vorschläge von luCode.
-#[get("/agents/<kind>/models?<account>")]
-async fn models(state: &State<AppState>, user: CurrentUser, kind: &str, account: Option<i64>) -> AppResult<Json<ModelList>> {
+/// `GET /agents/<kind>/models?account=&refresh=` – Modelle, wenn möglich vom CLI selbst gelistet,
+/// sonst die Vorschläge von luCode. `refresh=true` fragt das CLI neu.
+#[get("/agents/<kind>/models?<account>&<refresh>")]
+async fn list_models(state: &State<AppState>, user: CurrentUser, kind: &str, account: Option<i64>, refresh: Option<bool>) -> AppResult<Json<ModelList>> {
     let kind = AgentKind::parse(kind).ok_or(AppError::NotFound)?;
-    let s = spec(kind);
-    let builtin = ModelList { models: s.builtin_models(), source: "builtin".into() };
-    let Some((bin, _)) = tools::find_agent(state, kind) else {
-        return Ok(Json(builtin));
-    };
     let acc = match account {
         Some(id) => Some(accounts::get_row(state, user.id(), id).await?),
         None => accounts::default_for(state, user.id(), kind).await?,
     };
-    let args: &[&str] = match kind {
-        AgentKind::Codex => &["debug", "models"],
-        AgentKind::Opencode | AgentKind::Kilo => &["models"],
-        _ => return Ok(Json(builtin)),
-    };
-    let mut cmd = crate::platform::command(&bin);
-    cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    super::env::apply_base(&mut cmd, state);
-    if let Some(acc) = &acc {
-        for (k, v) in accounts::env_for(state, acc) {
-            cmd.env(k, v);
-        }
-    }
-    let out = match tokio::time::timeout(Duration::from_secs(40), cmd.output()).await {
-        Ok(Ok(o)) if o.status.success() => o,
-        _ => return Ok(Json(builtin)),
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let models = match kind {
-        AgentKind::Codex => parse_codex_models(&text),
-        _ => text
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty() && l.contains('/') && !l.contains(' '))
-            .take(400)
-            .map(|l| ModelOption { id: l.to_string(), label: l.to_string() })
-            .collect(),
-    };
-    if models.is_empty() {
-        return Ok(Json(builtin));
-    }
-    Ok(Json(ModelList { models, source: "cli".into() }))
-}
-
-/// `codex debug models` → sichtbare Modelle nach Priorität.
-fn parse_codex_models(text: &str) -> Vec<ModelOption> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
-    let mut list: Vec<(i64, ModelOption)> = v["models"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|m| m["visibility"].as_str() != Some("hide"))
-                .filter_map(|m| {
-                    let id = m["slug"].as_str()?.to_string();
-                    let label = m["display_name"].as_str().unwrap_or(&id).to_string();
-                    Some((m["priority"].as_i64().unwrap_or(99), ModelOption { id, label }))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    list.sort_by_key(|(p, _)| *p);
-    list.into_iter().map(|(_, m)| m).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn codex_models() {
-        let text = r#"{"models":[{"slug":"b","display_name":"B","visibility":"list","priority":2},{"slug":"a","display_name":"A","visibility":"list","priority":1},{"slug":"x","visibility":"hide","priority":0}]}"#;
-        let m = super::parse_codex_models(text);
-        assert_eq!(m.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
-    }
+    Ok(Json(models::list(state, kind, acc.as_ref(), refresh == Some(true)).await))
 }

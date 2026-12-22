@@ -122,10 +122,12 @@ pub fn env_for(state: &AppState, r: &AccountRow) -> Vec<(String, String)> {
         ("CLAUDE_CONFIG_DIR".into(), p(".claude")),
         ("CODEX_HOME".into(), p(".codex")),
         ("GEMINI_CLI_HOME".into(), home.to_string_lossy().into_owned()),
+        ("GROK_HOME".into(), p(".grok")),
         // Keine Selbst-Aktualisierung: Versionen verwaltet luCode (Einstellungen → Werkzeuge)
         ("DISABLE_AUTOUPDATER".into(), "1".into()),
         ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
         ("KILO_DISABLE_AUTOUPDATE".into(), "1".into()),
+        ("GROK_DISABLE_AUTOUPDATER".into(), "1".into()),
     ]);
     // macOS: Im Konto-Home gibt es keinen Schlüsselbund. Schreibversuche dorthin scheitern still,
     // statt dass macOS „Schlüsselbund nicht gefunden“ zeigt (`security`-Ersatz vor dem System)
@@ -143,7 +145,6 @@ pub fn env_for(state: &AppState, r: &AccountRow) -> Vec<(String, String)> {
         // Zusätzliche Namen, unter denen die CLIs den Schlüssel ebenfalls suchen
         match (r.kind(), var.as_str()) {
             (AgentKind::Codex, "OPENAI_API_KEY") => env.push(("CODEX_API_KEY".into(), secret.to_string())),
-            (AgentKind::Grok, "GROK_API_KEY") => env.push(("XAI_API_KEY".into(), secret.to_string())),
             (AgentKind::Gemini, "GEMINI_API_KEY") => env.push(("GOOGLE_API_KEY".into(), secret.to_string())),
             _ => {}
         }
@@ -154,7 +155,7 @@ pub fn env_for(state: &AppState, r: &AccountRow) -> Vec<(String, String)> {
 /// Home mit den üblichen Unterordnern anlegen.
 pub async fn ensure_home(state: &AppState, id: i64) -> AppResult<PathBuf> {
     let home = home(state, id);
-    for sub in [".config", ".local/share", ".local/state", ".cache", ".claude", ".codex", ".gemini", "AppData/Roaming", "AppData/Local"] {
+    for sub in [".config", ".local/share", ".local/state", ".cache", ".claude", ".codex", ".gemini", ".grok", "AppData/Roaming", "AppData/Local"] {
         tokio::fs::create_dir_all(home.join(sub)).await?;
     }
     Ok(home)
@@ -383,8 +384,10 @@ async fn login(state: &State<AppState>, user: CurrentUser, id: i64) -> AppResult
     if s.login_command.is_empty() {
         return Err(AppError::bad(format!("{} kennt keine Anmeldung im CLI – bitte einen API-Schlüssel eintragen.", r.kind().name())));
     }
-    if tools::find_agent(state, r.kind()).is_none() {
-        return Err(AppError::bad(format!("{} ist nicht installiert (Einstellungen → Werkzeuge).", r.kind().name())));
+    match tools::find_agent(state, r.kind()) {
+        None => return Err(AppError::bad(format!("{} ist nicht installiert (Einstellungen → Werkzeuge).", r.kind().name()))),
+        Some((bin, _)) if tools::outdated_grok(r.kind(), &bin) => return Err(AppError::bad(tools::GROK_OUTDATED)),
+        Some(_) => {}
     }
     ensure_home(state, id).await?;
     let (extra, help) = login_env(state.config.is_desktop(), r.kind(), s.login_help);
@@ -486,7 +489,18 @@ async fn probe(state: &AppState, r: &AccountRow) -> (String, String) {
                 needs_login("Kein Anbieter angemeldet.")
             }
         }
-        AgentKind::Grok => needs_login("Bitte einen API-Schlüssel eintragen."),
+        AgentKind::Grok => {
+            let signed_in = tokio::fs::read(home.join(".grok").join("auth.json"))
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v.as_object().is_some_and(|o| !o.is_empty()));
+            if signed_in {
+                ok("Mit Grok angemeldet.")
+            } else {
+                needs_login("Nicht angemeldet.")
+            }
+        }
     }
 }
 

@@ -6,7 +6,7 @@
 //! * Codex: `exec --json` (thread.started, item.*, turn.completed …)
 //! * Gemini CLI: `--output-format stream-json` (init, message, tool_use, tool_result, result)
 //! * OpenCode / Kilo: `run --format json` (step_start, text, tool_use, step_finish, error)
-//! * Grok CLI: `-p` (OpenAI-Nachrichten als JSON-Zeilen am Ende)
+//! * Grok CLI: `--output-format streaming-messages-json` (Aufbau wie bei Claude Code)
 
 use lucode_shared::agents::EditDiff;
 use lucode_shared::AgentKind;
@@ -474,34 +474,68 @@ fn opencode(v: &Value) -> Vec<Ev> {
 
 // ------------------------------------------------------------------ Grok CLI
 
+/// Grok schreibt dieselben Ereignisse wie Claude Code; eigen sind nur die Ergebnisse der Werkzeuge
+/// (JSON als Text) und MCP-Aufrufe (`use_tool` mit dem Namen des Werkzeugs in der Eingabe).
 fn grok(v: &Value) -> Vec<Ev> {
-    let mut out = Vec::new();
-    match v["role"].as_str().unwrap_or("") {
-        "assistant" => {
-            let t = s(&v["content"]);
-            if let Some(calls) = v["tool_calls"].as_array() {
-                if !t.trim().is_empty() {
-                    out.push(Ev::Text(t.clone()));
-                }
-                for c in calls {
-                    let args = c["function"]["arguments"].as_str().unwrap_or("{}");
-                    let input = serde_json::from_str(args).unwrap_or(Value::String(args.to_string()));
-                    out.push(Ev::ToolStart { id: s(&c["id"]), name: s(&c["function"]["name"]), input });
-                }
-            } else if t.starts_with("Error: ") {
-                out.push(Ev::Error(t.trim_start_matches("Error: ").to_string()));
-            } else if !t.trim().is_empty() {
-                out.push(Ev::Text(t));
+    claude(v)
+        .into_iter()
+        .filter_map(|ev| match ev {
+            // Fehler vor dem Start (nicht angemeldet, unbekannte Sitzung) kommen ohne ID
+            Ev::Session(id) if id.is_empty() => None,
+            Ev::ToolStart { id, name, input } if name == "use_tool" => {
+                let tool = input["tool_name"].as_str().filter(|t| !t.is_empty()).map(|t| format!("mcp__{t}")).unwrap_or(name);
+                Some(Ev::ToolStart { id, name: tool, input: input["tool_input"].clone() })
             }
-        }
-        "tool" => {
-            let t = content_text(&v["content"]);
-            let error = t.starts_with("Error");
-            out.push(Ev::ToolEnd { id: s(&v["tool_call_id"]), output: t, error });
-        }
-        _ => {}
+            Ev::ToolEnd { id, output, error } => {
+                let (output, failed) = grok_output(&output);
+                Some(Ev::ToolEnd { id, output, error: error || failed })
+            }
+            Ev::Result { error: true, text } if text.starts_with("Not signed in") => {
+                Some(Ev::Result { error: true, text: "Das Grok-Konto ist nicht angemeldet (Einstellungen → Agenten → Anmelden).".into() })
+            }
+            ev => Some(ev),
+        })
+        .collect()
+}
+
+/// Ergebnis eines Grok-Werkzeugs, z. B. `{"type":"Bash","output":[104,…],"exit_code":0}`, als Text
+/// und ob der Befehl fehlschlug. Unbekanntes bleibt, wie es kommt.
+fn grok_output(text: &str) -> (String, bool) {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return (text.to_string(), false) };
+    // Ausgaben von Programmen stehen als Liste von Bytes da
+    let bytes = |v: &Value| -> Option<String> {
+        let b: Option<Vec<u8>> = v.as_array()?.iter().map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok())).collect();
+        Some(strip_ansi(&String::from_utf8_lossy(&b?)))
+    };
+    let known = match v["type"].as_str().unwrap_or("") {
+        "Bash" => bytes(&v["output"]).map(|mut out| {
+            let code = v["exit_code"].as_i64().unwrap_or(0);
+            if code != 0 {
+                out.push_str(&format!("\n(exit {code})"));
+            }
+            (out, code != 0)
+        }),
+        "GrepSearch" => bytes(&v["stdout"]).map(|out| {
+            let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with("<workspace_result") && !l.starts_with("</workspace_result")).collect();
+            (lines.join("\n"), false)
+        }),
+        "MCP" => v["output"].as_object().and_then(|o| o.iter().next()).map(|(k, out)| (content_text(out), k.to_lowercase().contains("error"))),
+        _ => None,
+    };
+    if let Some(k) = known {
+        return k;
     }
-    out
+    // Alle anderen: `{"type":"ReadFile","FileContent":{…}}` – der Text steht in einem festen Feld
+    let inner = v.as_object().and_then(|o| o.iter().find(|(k, _)| *k != "type").map(|(_, x)| x)).unwrap_or(&Value::Null);
+    let field = ["raw_output", "tool_output_for_prompt_concise", "summary_for_prompt", "content", "message"].iter().find_map(|k| inner[*k].as_str());
+    match (field, inner) {
+        (Some(t), _) => (t.to_string(), false),
+        (None, Value::String(t)) => (t.clone(), false),
+        _ => match v["content"].as_str() {
+            Some(t) => (t.to_string(), false),
+            None => (content_text(&v), false),
+        },
+    }
 }
 
 // ------------------------------------------------------------------ Werkzeuge beschreiben
@@ -551,7 +585,7 @@ pub fn describe(name: &str, input: &Value, workdirs: &[String]) -> (String, Stri
         String::new()
     };
     let rel = |p: String| -> String { workdirs.iter().find_map(|w| strip_dir(&p, w)).unwrap_or(p) };
-    let path = rel(field(&["file_path", "filePath", "absolute_path", "path", "notebook_path", "dir_path", "file"]));
+    let path = rel(field(&["file_path", "filePath", "absolute_path", "path", "notebook_path", "dir_path", "file", "target_file", "target_directory"]));
 
     // MCP: Claude „mcp__server__tool“, Codex (umbenannt) ebenso, OpenCode „server_tool“
     if let Some(rest) = name.strip_prefix("mcp__") {
@@ -589,7 +623,7 @@ pub fn describe(name: &str, input: &Value, workdirs: &[String]) -> (String, Stri
             let content = field(&["content", "contents", "file_text"]);
             ("write", path.clone(), "Write", diffs(vec![(String::new(), content)]))
         }
-        "edit" | "replace" | "str_replace_editor" | "str_replace" | "notebookedit" | "edit_file" => {
+        "edit" | "replace" | "str_replace_editor" | "str_replace" | "search_replace" | "notebookedit" | "edit_file" => {
             let before = field(&["old_string", "oldString", "old_str", "old_text"]);
             let after = field(&["new_string", "newString", "new_str", "new_text", "new_source"]);
             ("edit", path.clone(), "Edit", diffs(vec![(before, after)]))
@@ -618,7 +652,8 @@ pub fn describe(name: &str, input: &Value, workdirs: &[String]) -> (String, Stri
             let t = if files.is_empty() { path.clone() } else { files.join(", ") };
             ("edit", t, "Edit", Vec::new())
         }
-        "bash" | "run_shell_command" | "shell" | "command_execution" | "exec_command" | "bashoutput" | "killshell" => {
+        "bash" | "run_shell_command" | "shell" | "command_execution" | "exec_command" | "bashoutput" | "killshell" | "run_terminal_command"
+        | "run_terminal_cmd" => {
             let cmd = field(&["command", "cmd"]);
             // Codex: "bash -lc '…'" → nur der eigentliche Befehl
             let cmd = cmd
@@ -630,15 +665,16 @@ pub fn describe(name: &str, input: &Value, workdirs: &[String]) -> (String, Stri
             let first = cmd.lines().next().unwrap_or("").to_string();
             ("command", trunc(&first, 120), "Run", Vec::new())
         }
-        "grep" | "search_file_content" | "glob" | "search" | "find" | "list" | "ls" | "list_directory" | "codebase_search" => {
+        "grep" | "search_file_content" | "glob" | "search" | "find" | "list" | "ls" | "list_directory" | "list_dir" | "codebase_search"
+        | "search_tool" => {
             let pat = field(&["pattern", "query", "regex", "glob"]);
             let t = if pat.is_empty() { path.clone() } else { pat };
             ("search", trunc(&t, 120), "Search", Vec::new())
         }
         "webfetch" | "web_fetch" | "fetch" => ("web", trunc(&field(&["url", "prompt"]), 120), "Fetch", Vec::new()),
         "websearch" | "web_search" | "google_web_search" => ("web", trunc(&field(&["query", "q"]), 120), "Search web", Vec::new()),
-        "task" | "agent" | "collab_tool_call" => ("task", trunc(&field(&["description", "title", "prompt"]), 120), "Task", Vec::new()),
-        "todowrite" | "todo_list" | "write_todos" | "todoread" | "create_todo_list" | "update_todo_list" => {
+        "task" | "agent" | "collab_tool_call" | "spawn_subagent" => ("task", trunc(&field(&["description", "title", "prompt"]), 120), "Task", Vec::new()),
+        "todowrite" | "todo_write" | "todo_list" | "write_todos" | "todoread" | "create_todo_list" | "update_todo_list" => {
             let n = input["todos"].as_array().or(input["items"].as_array()).map(|a| a.len()).unwrap_or(0);
             ("todo", if n > 0 { format!("{n}") } else { String::new() }, "Todos", Vec::new())
         }
@@ -720,6 +756,46 @@ mod tests {
         assert_eq!(ev, vec![Ev::UsageAdd { input: 5, output: 5, cost: 0.01, cache_read: 2, cache_write: 0, reasoning: 1 }]);
     }
 
+    /// Zeilen des echten Grok-CLI 1.0.116 (gegen eine nachgeahmte API aufgezeichnet, gekürzt).
+    #[test]
+    fn grok_stream() {
+        let mut p = Parser::new(AgentKind::Grok);
+        assert_eq!(
+            p.line(r#"{"type":"system","subtype":"init","session_id":"01a2","mcp_servers":[{"name":"lucode","status":"pending"}]}"#),
+            vec![Ev::Session("01a2".into())]
+        );
+        assert_eq!(
+            p.line(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}},"parent_tool_use_id":null}"#),
+            vec![Ev::TextDelta("Hi".into())]
+        );
+        // MCP-Werkzeuge ruft Grok über `use_tool` auf
+        let ev = p.line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"use_tool","input":{"tool_name":"lucode__ask_user","tool_input":{"question":"ok?"}}}]},"parent_tool_use_id":null}"#);
+        assert!(ev.contains(&Ev::ToolStart { id: "c1".into(), name: "mcp__lucode__ask_user".into(), input: json!({"question": "ok?"}) }));
+        let mut end = |content: &str| {
+            let line = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c", "content": content, "is_error": false}]}, "parent_tool_use_id": null});
+            match p.line(&line.to_string()).pop() {
+                Some(Ev::ToolEnd { output, error, .. }) => (output, error),
+                other => panic!("{other:?}"),
+            }
+        };
+        let s = |t: &str| t.to_string();
+        assert_eq!(end(r#"{"type":"MCP","tool_name":"ask_user","server_name":"lucode","output":{"OkayOutput":"Antwort: ja"}}"#), (s("Antwort: ja"), false));
+        assert_eq!(end(r#"{"type":"Bash","output":[104,105,10],"output_for_prompt":"exit: 3\nhi\n","exit_code":3,"command":"x"}"#), (s("hi\n\n(exit 3)"), true));
+        assert_eq!(end(r#"{"type":"Bash","output":[195,164,10],"exit_code":0}"#), (s("ä\n"), false));
+        assert_eq!(end(r#"{"type":"ReadFile","FileContent":{"content":"1→eins\n","raw_output":"eins\n","total_lines":1}}"#), (s("eins\n"), false));
+        assert_eq!(end(r#"{"type":"ReadFile","FileNotFound":"Error: x does not exist."}"#).0, "Error: x does not exist.");
+        assert_eq!(end(r#"{"type":"ListDir","Content":{"content":"- /w/\n  - a.txt","absolute_root_path":"/w/."}}"#).0, "- /w/\n  - a.txt");
+        assert_eq!(end(r#"{"type":"SearchReplace","EditsApplied":{"old_string":"a","new_string":"b","tool_output_for_prompt_concise":"The file a.txt has been updated."}}"#).0, "The file a.txt has been updated.");
+        assert_eq!(end(r#"{"type":"SearchReplace","NoMatchesFound":{"message":"not found","file_path":"/w/a.txt"}}"#).0, "not found");
+        assert_eq!(end(r#"{"type":"Todo","TodosUpdated":{"summary_for_prompt":"- [in_progress] 1: Lesen\n"}}"#).0, "- [in_progress] 1: Lesen\n");
+        assert_eq!(end(r#"{"type":"SearchTool","result_count":1,"content":"{}"}"#).0, "{}");
+        assert_eq!(end("kein json").0, "kein json");
+        // Fehler vor dem Start: keine leere Sitzung melden, verständlicher Text
+        let ev = p.line(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Not signed in. To authenticate …"],"session_id":""}"#);
+        assert!(!ev.iter().any(|e| matches!(e, Ev::Session(_))));
+        assert!(ev.iter().any(|e| matches!(e, Ev::Result { error: true, text } if text.contains("nicht angemeldet"))));
+    }
+
     #[test]
     fn describe_tools() {
         let w = vec!["/w".to_string()];
@@ -737,6 +813,16 @@ mod tests {
         assert_eq!((k.as_str(), t.as_str()), ("mcp", "lugit · create_pull_request"));
         let (k, t, _, _) = describe("lugit_whoami", &json!({}), &w);
         assert_eq!((k.as_str(), t.as_str()), ("mcp", "lugit · whoami"));
+        // Grok
+        let kind = |name: &str, input: Value| {
+            let (k, t, _, _) = describe(name, &input, &w);
+            (k, t)
+        };
+        assert_eq!(kind("read_file", json!({"target_file": "/w/a.rs"})), ("read".into(), "a.rs".into()));
+        assert_eq!(kind("run_terminal_command", json!({"command": "ls -la"})), ("command".into(), "ls -la".into()));
+        assert_eq!(kind("search_replace", json!({"file_path": "a.rs", "old_string": "a", "new_string": "b"})), ("edit".into(), "a.rs".into()));
+        assert_eq!(kind("list_dir", json!({"target_directory": "/w"})), ("search".into(), ".".into()));
+        assert_eq!(kind("todo_write", json!({"todos": [{"content": "x"}]})), ("todo".into(), "1".into()));
         assert_eq!(strip_ansi("\x1b[31mrot\x1b[0m"), "rot");
     }
 
