@@ -33,6 +33,8 @@ pub struct Runtime {
     pub latest: Mutex<HashMap<String, String>>,
     /// Zwischengespeicherte Versionen: Programmpfad → (Zeitpunkt, Version)
     pub versions: Mutex<HashMap<PathBuf, (std::time::Instant, String)>>,
+    /// Vom CLI gelistete Modelle: (Agent, Konto) → (Zeitpunkt, Liste)
+    pub models: Mutex<HashMap<(&'static str, i64), (std::time::Instant, lucode_shared::agents::ModelList)>>,
     /// Thread-ID, deren Lauf gerade endete (für `wait_for_subagents`)
     pub finished: broadcast::Sender<i64>,
     port: AtomicU16,
@@ -54,6 +56,7 @@ pub fn get(state: &AppState) -> Arc<Runtime> {
                 jobs: Mutex::new(HashMap::new()),
                 latest: Mutex::new(HashMap::new()),
                 versions: Mutex::new(HashMap::new()),
+                models: Mutex::new(HashMap::new()),
                 finished: broadcast::channel(256).0,
                 port: AtomicU16::new(port),
             })

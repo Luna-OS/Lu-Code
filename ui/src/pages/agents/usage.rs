@@ -520,8 +520,8 @@ fn Report(report: UsageReport, cost: bool, compact: bool) -> Element {
                             div { class: "min-w-0 flex-1",
                                 div { class: "flex items-center gap-2",
                                     AgentIcon { kind: a.agent, size: 16 }
-                                    span { class: "font-medium", {a.agent.name()} }
-                                    span { class: "text-xs text-muted-foreground", {trf("{0} Sitzungen", &[&a.sessions])} }
+                                    span { class: "shrink-0 font-medium whitespace-nowrap", {a.agent.name()} }
+                                    span { class: "min-w-0 truncate text-xs text-muted-foreground", {if a.sessions == 1 { tr("1 Sitzung") } else { trf("{0} Sitzungen", &[&a.sessions]) }} }
                                     span { class: "ml-auto font-semibold tabular-nums", "{right}" }
                                 }
                                 p { class: "mt-0.5 text-xs text-muted-foreground tabular-nums", "{detail}" }
@@ -635,7 +635,7 @@ fn LineChart(report: UsageReport, cost: bool, light: bool, width: f64, height: f
     let top_v = nice_max(max);
     let x = move |i: usize| left + if n > 1 { pw * i as f64 / (n - 1) as f64 } else { pw / 2.0 };
     let y = move |v: f64| top + ph - ph * (v / top_v).min(1.0);
-    let fmt = move |v: f64| if cost { if top_v < 1.0 { format!("${v:.2}") } else { format!("${v:.0}") } } else { short(v as i64) };
+    let fmt = move |v: f64| if cost { if top_v < 0.05 { format!("${v:.3}") } else if top_v < 10.0 { format!("${v:.2}") } else { format!("${v:.0}") } } else { short(v as i64) };
     let grid = "stroke: var(--border); stroke-width: 1";
     let mid = n / 2;
     let labels = [(0usize, "start"), (mid, "middle"), (n - 1, "end")];

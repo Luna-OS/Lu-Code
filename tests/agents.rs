@@ -10,7 +10,7 @@ mod common;
 
 use base64::Engine;
 use common::{json, TestApp, TestUser};
-use lucode_shared::agents::{AgentAccount, AgentInfo, TerminalInfo, ThreadDetail, ToolCall};
+use lucode_shared::agents::{AgentAccount, AgentInfo, ModelList, TerminalInfo, ThreadDetail, ToolCall};
 use lucode_shared::{AgentKind, Message, ThreadStatus, ThreadSummary};
 use rocket::http::{Header, Status};
 use serde_json::{json as j, Value};
@@ -35,6 +35,12 @@ for a in "$@"; do
   [ "$prev" = "--mcp-config" ] && cp "$a" "$HOME/last-mcp.json"
   prev="$a"
 done
+# Test „Sitzung weg“: die alte Sitzung hat das CLI inzwischen gelöscht (Meldung von 2.1.355)
+if [ -f "$HOME/gone-$SID" ]; then
+  echo "No conversation found with session ID: $SID" >&2
+  printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"'"$SID"'","errors":["No conversation found with session ID: '"$SID"'"]}'
+  exit 1
+fi
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"'"$SID"'","mcp_servers":[{"name":"lucode","status":"connected"}]}'
 # Test „Stopp während des Wartens“: jede Anfrage läuft ab
 [ -f "$HOME/always-timeout" ] && PROMPT="zeitlimit"
@@ -83,6 +89,9 @@ const FAKE_CODEX: &str = r#"#!/bin/sh
 case "$1" in
   --version) echo "codex-cli 0.0.1"; exit 0 ;;
   login) echo "Logged in using an API key"; exit 0 ;;
+  debug) echo '{"models":[
+    {"slug":"gpt-neu","display_name":"GPT-9-Neu","visibility":"list","priority":1,"supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"},{"effort":"max"},{"effort":"ultra"}]},
+    {"slug":"gpt-alt","display_name":"GPT-Alt","visibility":"list","priority":2,"supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"}]}]}'; exit 0 ;;
 esac
 printf '%s\n' "$@" > "$HOME/last-args"
 env > "$HOME/last-env"
@@ -97,6 +106,28 @@ printf '%s\n' '{"type":"item.started","item":{"id":"item_1","type":"command_exec
 printf '%s\n' '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc ls","aggregated_output":"README.md\n","exit_code":0,"status":"completed"}}'
 printf '%s\n' '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Codex fertig"}}'
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10}}'
+"#;
+
+const FAKE_GROK: &str = r#"#!/bin/sh
+# Nachgeahmtes Grok-CLI von xAI (Test): Ausgabe wie `grok --output-format streaming-messages-json`
+case "$1" in
+  --version) echo "grok 9.9.9"; exit 0 ;;
+  models) printf 'Default model: grok-9\n\nAvailable models:\n  * grok-9 (default)\n  - grok-8\n'; exit 0 ;;
+esac
+printf '%s\n' "$@" > "$HOME/last-args"
+env > "$HOME/last-env"
+SID="grok-$$"
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--resume" ] && SID="$a"
+  [ "$prev" = "--prompt-file" ] && cp "$a" "$HOME/last-prompt"
+  prev="$a"
+done
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"'"$SID"'","mcp_servers":[{"name":"lucode","status":"pending"}]}'
+printf '%s\n' '{"type":"assistant","message":{"id":"m0","content":[{"type":"tool_use","id":"c1","name":"run_terminal_command","input":{"command":"ls"}}],"usage":{"input_tokens":10,"output_tokens":2}},"parent_tool_use_id":null}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"{\"type\":\"Bash\",\"output\":[97,46,116,120,116,10],\"exit_code\":0}","is_error":false}]},"parent_tool_use_id":null}'
+printf '%s\n' '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Grok fertig"}]},"parent_tool_use_id":null}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Grok fertig","session_id":"'"$SID"'","total_cost_usd":0.5,"usage":{"input_tokens":30,"cache_read_input_tokens":10,"output_tokens":7}}'
 "#;
 
 fn install_fake(t: &TestApp, program: &str, script: &str) {
@@ -315,7 +346,7 @@ async fn codex_run_and_resume() {
     assert_eq!((cmd.kind.as_str(), cmd.target.as_str(), cmd.status.as_str()), ("command", "ls", "ok"));
     assert_eq!(msgs[3].content, "Codex fertig");
     let args = std::fs::read_to_string(home(&t, acc.id).join("last-args")).unwrap();
-    for a in ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "model_reasoning_effort=\"xhigh\"", "-"] {
+    for a in ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "model_reasoning_effort=\"max\"", "-"] {
         assert!(args.lines().any(|l| l == a), "{a} fehlt in {args}");
     }
     assert!(args.contains("mcp_servers.lucode.bearer_token_env_var=\"LUCODE_MCP_TOKEN\""));
@@ -324,12 +355,90 @@ async fn codex_run_and_resume() {
     assert!(env.contains(&format!("CODEX_HOME={}", home(&t, acc.id).join(".codex").display())));
     assert!(env.lines().any(|l| l.starts_with("LUCODE_MCP_TOKEN=")));
 
+    // „Max“ und „Ultra“ nur, wenn das Modell sie hat – sonst die höchste Stufe darunter
+    for (model, effort, want) in [("gpt-neu", "ultra", "ultra"), ("gpt-alt", "ultra", "xhigh"), ("gpt-alt", "max", "xhigh"), ("gpt-unbekannt", "max", "xhigh")] {
+        let x: ThreadSummary = post(&t, &anna, "/api/v1/threads", j!({"prompt": "x", "agent": "codex", "model": model, "effort": effort})).await;
+        assert_eq!(x.effort, effort);
+        settle(&t, &anna, x.id).await;
+        let args = std::fs::read_to_string(home(&t, acc.id).join("last-args")).unwrap();
+        assert!(args.contains(&format!("model_reasoning_effort=\"{want}\"")), "{model} {effort}: {args}");
+    }
+    let l: ModelList = get(&t, &anna, &format!("/api/v1/agents/codex/models?account={}", acc.id)).await;
+    assert_eq!(l.source, "cli");
+    assert_eq!((l.models[0].label.as_str(), l.models[1].efforts.join(" ").as_str()), ("GPT-9 Neu", "low xhigh"));
+
     // Fortsetzen: codex exec resume <id> …
     let _: ThreadSummary = post(&t, &anna, &format!("/api/v1/threads/{}/messages", s.id), j!({"text": "weiter"})).await;
     settle(&t, &anna, s.id).await;
     let args = std::fs::read_to_string(home(&t, acc.id).join("last-args")).unwrap();
     let lines: Vec<&str> = args.lines().collect();
     assert_eq!(&lines[..3], &["exec", "resume", d.session_id.as_str()]);
+}
+
+/// Das offizielle Grok-CLI: Sitzungen, Stufen, MCP über die Konfiguration des Kontos, Nur lesen.
+#[rocket::async_test]
+async fn grok_run_and_resume() {
+    let t = setup().await;
+    install_fake(&t, "grok", FAKE_GROK);
+    let anna = t.user("anna", false).await;
+    let acc = account(&t, &anna, "grok", "xAI", "xai-abcdefghijkl").await;
+    let h = home(&t, acc.id);
+    let l: ModelList = get(&t, &anna, "/api/v1/agents/grok/models").await;
+    assert_eq!(l.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["grok-9", "grok-8"]);
+
+    let s: ThreadSummary = post(&t, &anna, "/api/v1/threads", j!({"prompt": "Liste die Dateien", "agent": "grok", "model": "grok-9", "effort": "high"})).await;
+    let d = settle(&t, &anna, s.id).await;
+    assert_eq!(d.thread.status, ThreadStatus::Done, "{d:#?}");
+    assert!(d.session_id.starts_with("grok-"));
+    assert_eq!((d.runs[0].input_tokens, d.runs[0].output_tokens, d.runs[0].cost_usd), (40, 7, 0.5));
+    let msgs = messages(&t, &anna, s.id).await;
+    assert_eq!(msgs.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["user", "tool", "assistant"], "{msgs:#?}");
+    let cmd: ToolCall = serde_json::from_value(msgs[1].data.clone()).unwrap();
+    assert_eq!((cmd.kind.as_str(), cmd.target.as_str(), cmd.output.as_str()), ("command", "ls", "a.txt\n"));
+    let args = std::fs::read_to_string(h.join("last-args")).unwrap();
+    assert!(args.contains("--output-format\nstreaming-messages-json\n") && args.contains("--effort\nhigh\n") && args.contains("-m\ngrok-9\n"), "{args}");
+    assert!(args.contains("--permission-mode\nbypassPermissions\n--trust\n") && args.contains("--rules=You run inside luCode"), "{args}");
+    let env = std::fs::read_to_string(h.join("last-env")).unwrap();
+    assert!(env.lines().any(|l| l == "XAI_API_KEY=xai-abcdefghijkl") && env.lines().any(|l| l.starts_with("LUCODE_MCP_TOKEN=")));
+    assert!(env.contains(&format!("GROK_HOME={}", h.join(".grok").display())));
+    let config = std::fs::read_to_string(h.join(".grok/config.toml")).unwrap();
+    assert!(config.contains("[mcp_servers.lucode]") && config.contains("${LUCODE_MCP_TOKEN}"), "{config}");
+
+    // Fortsetzen: nur die neue Nachricht, der Verlauf steckt in der Sitzung
+    let _: ThreadSummary = post(&t, &anna, &format!("/api/v1/threads/{}/messages", s.id), j!({"text": "weiter"})).await;
+    settle(&t, &anna, s.id).await;
+    let args = std::fs::read_to_string(h.join("last-args")).unwrap();
+    assert!(args.contains(&format!("--resume\n{}\n", d.session_id)), "{args}");
+    assert_eq!(std::fs::read_to_string(h.join("last-prompt")).unwrap(), "weiter");
+
+    // Nur lesen: feste Liste von Werkzeugen, keine MCP-Aufrufe, kein Zugang zu luCode. Ein Modell des
+    // früheren Grok-CLIs (aus einer alten Auswahl) geht nicht mit
+    let r: ThreadSummary = post(&t, &anna, "/api/v1/threads", j!({"prompt": "Was macht das?", "agent": "grok", "model": "grok-code-fast-1", "readOnly": true})).await;
+    settle(&t, &anna, r.id).await;
+    let args = std::fs::read_to_string(h.join("last-args")).unwrap();
+    assert!(args.contains("--tools\nread_file,grep,list_dir,web_search,web_fetch\n--deny\nMCPTool\n") && !args.contains("bypass") && !args.contains("--trust"), "{args}");
+    assert!(!args.contains("-m\n"), "{args}");
+    let env = std::fs::read_to_string(h.join("last-env")).unwrap();
+    assert!(!env.contains("LUCODE_MCP_TOKEN"));
+}
+
+/// Das frühere Grok-CLI heisst auch `grok`, versteht die Argumente aber nicht: klarer Hinweis.
+#[rocket::async_test]
+async fn old_grok_asks_for_an_update() {
+    let t = setup().await;
+    install_fake(&t, "alt", "#!/bin/sh\necho 0.0.34\n");
+    let bin = t.state.config.tools_dir().join("npm").join("bin");
+    let pkg = t.state.config.tools_dir().join("npm/lib/node_modules/@vibe-kit/grok-cli/dist");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::rename(bin.join("alt"), pkg.join("index.js")).unwrap();
+    std::os::unix::fs::symlink("../lib/node_modules/@vibe-kit/grok-cli/dist/index.js", bin.join("grok")).unwrap();
+    let anna = t.user("anna", false).await;
+    account(&t, &anna, "grok", "xAI", "xai-abcdefghijkl").await;
+    let s: ThreadSummary = post(&t, &anna, "/api/v1/threads", j!({"prompt": "Hallo", "agent": "grok"})).await;
+    let d = settle(&t, &anna, s.id).await;
+    assert_eq!(d.thread.status, ThreadStatus::Error);
+    let msgs = messages(&t, &anna, s.id).await;
+    assert!(msgs.last().unwrap().content.contains("Einstellungen → Werkzeuge"), "{msgs:#?}");
 }
 
 #[rocket::async_test]
@@ -833,6 +942,36 @@ async fn timeout_retries_in_same_run_and_resumes_session() {
     assert_eq!(notice.data["detail"], "Request timed out");
     assert_eq!(msgs.iter().filter(|m| m.role == "user").count(), 1, "kein zusätzlicher Prompt im Chat");
     assert_eq!(msgs.last().unwrap().content, "Fertig: **main.rs** geändert.");
+}
+
+/// Claude Code löscht Sitzungen nach 30 Tagen. Der Chat darf dann nicht hängen bleiben: derselbe
+/// Lauf beginnt ohne Sitzung neu und bekommt den Verlauf aus luCode mit.
+#[rocket::async_test]
+async fn lost_session_starts_over_with_the_history() {
+    let t = setup().await;
+    let anna = t.user("anna", false).await;
+    let acc = account(&t, &anna, "claude", "Claude", "sk-ant-api03-abcdefgh").await;
+    let h = home(&t, acc.id);
+    let s: ThreadSummary = post(&t, &anna, "/api/v1/threads", j!({"prompt": "Die Farbe ist Blau", "agent": "claude"})).await;
+    let first = settle(&t, &anna, s.id).await;
+    std::fs::write(h.join(format!("gone-{}", first.session_id)), "").unwrap();
+
+    let _: ThreadSummary = post(&t, &anna, &format!("/api/v1/threads/{}/messages", s.id), j!({"text": "Welche Farbe?"})).await;
+    let d = settle(&t, &anna, s.id).await;
+    assert_eq!(d.thread.status, ThreadStatus::Done, "{d:#?}");
+    assert_eq!(d.runs.len(), 2, "kein zusätzlicher Lauf");
+    assert_ne!(d.session_id, first.session_id);
+    assert!(!std::fs::read_to_string(h.join("last-args")).unwrap().contains("--resume"));
+    let prompt = std::fs::read_to_string(h.join("last-prompt")).unwrap();
+    assert!(prompt.contains("User: Die Farbe ist Blau") && prompt.trim_end().ends_with("Welche Farbe?"), "{prompt}");
+    let msgs = messages(&t, &anna, s.id).await;
+    assert!(!msgs.iter().any(|m| m.role == "error" || m.content.contains("No conversation found")), "{msgs:#?}");
+    assert!(msgs.iter().any(|m| m.role == "system" && m.content == lucode::agents::runs::SESSION_LOST));
+
+    // Danach geht es ganz normal mit der neuen Sitzung weiter
+    let _: ThreadSummary = post(&t, &anna, &format!("/api/v1/threads/{}/messages", s.id), j!({"text": "Danke"})).await;
+    settle(&t, &anna, s.id).await;
+    assert!(std::fs::read_to_string(h.join("last-args")).unwrap().contains(&format!("--resume\n{}", d.session_id)));
 }
 
 #[rocket::async_test]

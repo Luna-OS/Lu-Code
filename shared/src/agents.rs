@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 pub struct ModelOption {
     pub id: String,
     pub label: String,
+    /// Denk-Stufen dieses Modells (leer = nicht bekannt, es gelten die des Agenten)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
 }
 
 /// Anmeldeart einer Agent-Art.
@@ -52,7 +55,8 @@ pub struct AgentInfo {
     pub bin_path: String,
     /// Vorschläge; freie Eingabe ist immer möglich, leer = Standard des CLIs
     pub models: Vec<ModelOption>,
-    /// Unterstützte Denk-Stufen ("low" | "medium" | "high" | "xhigh" | "max"), leer = keine Auswahl
+    /// Unterstützte Denk-Stufen ("low" | "medium" | "high" | "xhigh" | "max" | "ultra"), leer =
+    /// keine Auswahl. Kennt ein Modell nur einen Teil davon, steht das in [`ModelOption::efforts`]
     pub efforts: Vec<String>,
     pub auth_kinds: Vec<AuthKindInfo>,
     /// Befehl für die Anmeldung im Terminal (leer = nur Schlüssel)

@@ -84,7 +84,7 @@ Projekts – für jede Agent-Art gleich, auch für Subagenten und Bots.
 zusätzlich zu `lucode` und den Git-Plattformen – Agenten, Subagenten und Bots, nicht „nur lesen“.
 `agents/runs.rs` übersetzt sie je CLI: Claude Code `mcp.json`, Codex `-c mcp_servers.<name>.*`,
 Gemini `settings.json` im Home des Kontos (die eigenen Namen merkt `lucode-mcp.json` daneben, um
-gelöschte wieder zu entfernen), OpenCode/Kilo `mcp` (`local`/`remote`), Grok `.grok/settings.json`.
+gelöschte wieder zu entfernen), OpenCode/Kilo `mcp` (`local`/`remote`), Grok `.grok/config.toml` im Home des Kontos.
 Die `env` eines Servers als Programm steht zusätzlich in der Umgebung des CLIs (Claude Code setzt
 `${VAR}` in `args` selbst ein). Der Systemhinweis nennt die Namen. Ist Luma nicht erreichbar, zeigt
 der Tab einen Link auf das Repository von Luma.

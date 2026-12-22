@@ -1304,11 +1304,7 @@ mod tests {
 
 /// Hat der Thread eine offene Rückfrage?
 fn open_question(thread_id: i64) -> bool {
-    MESSAGES.read().get(&thread_id).is_some_and(|l| {
-        l.iter().rev().take(30).any(|m| {
-            m.role == "question" && serde_json::from_value::<QuestionData>(m.data.clone()).is_ok_and(|d| d.answer.is_none() && !d.expired)
-        })
-    })
+    MESSAGES.read().get(&thread_id).is_some_and(|l| super::inbox::last_open(l).is_some())
 }
 
 /// "1:05:09" bzw. "4:09".
@@ -1393,7 +1389,7 @@ fn RateLimitCard(thread_id: i64, data: SystemData) -> Element {
 
 /// Rückfrage des Agenten: Optionen, eigene Antwort oder „Selbst entscheiden lassen“.
 #[component]
-fn QuestionCard(m: Message) -> Element {
+pub fn QuestionCard(m: Message, #[props(default)] plain: bool) -> Element {
     let data: QuestionData = serde_json::from_value(m.data.clone()).unwrap_or_default();
     let thread_id = m.thread_id;
     let mid = m.id;
@@ -1439,10 +1435,12 @@ fn QuestionCard(m: Message) -> Element {
     let options = data.options.clone();
     let multiple = data.multiple;
     rsx! {
-        div { class: "rounded-xl border border-info/40 bg-card p-4 shadow-sm",
-            div { class: "mb-1 flex items-center gap-2 text-xs font-medium text-info",
-                icons::MessageCircleQuestion { class: "size-4" }
-                {tr("Rückfrage")}
+        div { class: if plain { "" } else { "rounded-xl border border-info/40 bg-card p-4 shadow-sm" },
+            if !plain {
+                div { class: "mb-1 flex items-center gap-2 text-xs font-medium text-info",
+                    icons::MessageCircleQuestion { class: "size-4" }
+                    {tr("Rückfrage")}
+                }
             }
             p { class: "text-[15px] leading-relaxed whitespace-pre-wrap", "{m.content}" }
             if !options.is_empty() {

@@ -46,6 +46,7 @@ pub fn AppLayout() -> Element {
     });
 
     super::parts::remember_new_thread_project();
+    crate::pages::agents::use_inbox();
     // Klick auf eine Benachrichtigung oder in der Menüleiste: Thread öffnen (-1 = neuer Thread)
     use_effect(move || {
         if let Some(id) = crate::notify::OPEN_THREAD() {
@@ -284,7 +285,9 @@ fn Sidebar(sheet: bool) -> Element {
     // Wie T3 Code: eine Liste über alle Projekte, unten „Arbeitet“, „Abgelegt“, „Ausgeblendet“
     let hidden: Vec<ThreadSummary> = all.iter().filter(|t| t.hidden).cloned().collect();
     let settled: Vec<ThreadSummary> = all.iter().filter(|t| !t.hidden && t.status == ThreadStatus::Settled).cloned().collect();
-    let working: Vec<ThreadSummary> = all.iter().filter(|t| !t.hidden && t.status.is_active()).cloned().collect();
+    let mut working: Vec<ThreadSummary> = all.iter().filter(|t| !t.hidden && t.status.is_active()).cloned().collect();
+    // Wer auf eine Antwort wartet, steht oben
+    working.sort_by_key(|t| crate::pages::agents::asks_since(t.id).is_none());
     let recent: Vec<ThreadSummary> = all.iter().filter(|t| !t.hidden && t.status != ThreadStatus::Settled && !t.status.is_active()).cloned().collect();
     let ids = |l: &[ThreadSummary]| l.iter().map(|t| t.id).collect::<Vec<i64>>();
     let (recent_ids, working_ids, settled_ids, hidden_ids) = (ids(&recent), ids(&working), ids(&settled), ids(&hidden));
@@ -543,12 +546,17 @@ fn GroupHeader(#[props(into)] label: String, count: usize, open: bool, ontoggle:
 fn ThreadState(thread: ThreadSummary) -> Element {
     let t = thread;
     let since = t.run_started_at.unwrap_or(t.last_activity_at);
+    let asks = crate::pages::agents::asks_since(t.id);
     rsx! {
         span { class: "flex shrink-0 items-center gap-1 text-[12px] tabular-nums group-hover/thread:invisible",
             match t.status {
                 ThreadStatus::Working => rsx! {
                     span { class: "size-3 rounded-full border-2 border-warning border-r-transparent animate-spin" }
                     span { class: "lu-shimmer text-foreground/80", {tr("Arbeitet")} " " Elapsed { since } }
+                },
+                ThreadStatus::Waiting if asks.is_some() => rsx! {
+                    icons::MessageCircleQuestion { class: "size-3.5 text-info" }
+                    span { class: "font-medium text-info", {tr("Fragt dich")} " " Elapsed { since: asks.unwrap_or(since) } }
                 },
                 ThreadStatus::Waiting => rsx! {
                     icons::CircleDashed { class: "size-3.5 animate-[spin_4s_linear_infinite]" }
@@ -584,6 +592,7 @@ pub fn StatusDot(thread: ThreadSummary) -> Element {
     let t = thread;
     let (class, title) = match t.status {
         ThreadStatus::Working => ("size-3 rounded-full border-2 border-warning border-r-transparent animate-spin", tr("Arbeitet")),
+        ThreadStatus::Waiting if crate::pages::agents::asks_since(t.id).is_some() => ("size-2.5 rounded-full bg-info ring-3 ring-info/25 animate-pulse", tr("Fragt dich")),
         ThreadStatus::Waiting => ("size-3 rounded-full border-2 border-info border-r-transparent animate-[spin_2.5s_linear_infinite]", tr("Wartet auf Subagenten")),
         ThreadStatus::Done => ("size-2 rounded-full bg-success", tr("Fertig")),
         ThreadStatus::Error if t.resume_at.is_some() => ("", tr("Rate-Limit – macht automatisch weiter")),
@@ -1773,10 +1782,12 @@ fn TopBar() -> Element {
                 // Befehlspalette: Suche über alle Chats und Befehle (auch Strg+K / ⌘K)
                 button {
                     class: TOP_BTN,
-                    title: trf("Suchen und Befehle ({0})", &[&util::keys("Strg+K")]),
+                    title: trf("Suchen und Befehle ({0})", &[&util::keys("⌘K")]),
                     onclick: move |_| *super::palette::PALETTE.write() = true,
                     icons::Search {}
                 }
+                // Offene Rückfragen der Agenten (nur wenn es welche gibt)
+                crate::pages::agents::InboxButton { class: TOP_BTN }
                 // Live: allen arbeitenden Agenten zusehen (Text und CLI)
                 crate::pages::agents::LiveButton { class: TOP_BTN }
                 // Natives CLI des Agenten statt des Chats

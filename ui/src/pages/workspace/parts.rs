@@ -153,6 +153,7 @@ pub fn Elapsed(since: i64) -> Element {
 #[component]
 pub fn ThreadState(thread: ThreadSummary) -> Element {
     let since = thread.run_started_at.unwrap_or(thread.last_activity_at);
+    let asks = crate::pages::agents::asks_since(thread.id);
     match thread.status {
         ThreadStatus::Working => rsx! {
             span { class: "inline-flex shrink-0 items-center gap-1 text-xs text-info",
@@ -162,6 +163,14 @@ pub fn ThreadState(thread: ThreadSummary) -> Element {
                     " "
                     Elapsed { since }
                 }
+            }
+        },
+        ThreadStatus::Waiting if asks.is_some() => rsx! {
+            span { class: "inline-flex shrink-0 items-center gap-1 text-xs font-medium text-info",
+                icons::MessageCircleQuestion { class: "size-3.5" }
+                {tr("Fragt dich")}
+                " "
+                Elapsed { since: asks.unwrap_or(since) }
             }
         },
         ThreadStatus::Waiting => rsx! {

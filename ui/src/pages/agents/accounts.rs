@@ -2,7 +2,7 @@
 //! Home), Konto hinzufügen (Name, Anmeldeart, Schlüssel), Anmeldung im CLI über ein Terminal,
 //! Status prüfen, Standard, Löschen. Darunter die Skills (Prompt-Bausteine für `$`).
 
-use super::data::{effort_label, reload_agents, reload_skills, use_agents, SKILLS};
+use super::data::{self, effort_label, reload_agents, reload_skills, use_agents, SKILLS};
 use super::icons::AgentIcon;
 use super::terminal::TerminalPane;
 use crate::api;
@@ -359,8 +359,8 @@ fn AddAccount(open: Signal<bool>, info: AgentInfo, on_created: EventHandler<Agen
                         Field { label: tr("Denk-Stufe"),
                             select { class: SELECT, value: "{effort}", onchange: move |e| effort.set(e.value()),
                                 option { value: "", {tr("Standard")} }
-                                for e in info.efforts.iter() {
-                                    option { value: "{e}", {effort_label(e)} }
+                                for e in data::efforts_of(kind, None, &model()) {
+                                    option { value: "{e}", {effort_label(&e)} }
                                 }
                             }
                         }
@@ -428,7 +428,7 @@ fn EditAccount(open: Signal<bool>, info: AgentInfo, account: AgentAccount) -> El
                     Field { label: tr("Modell-Vorgabe"),
                         input { class: "{INPUT} font-mono", list: "edit-models-{id}", placeholder: tr("Standard"), value: "{model}", oninput: move |e| model.set(e.value()) }
                         datalist { id: "edit-models-{id}",
-                            for m in info.models.iter() {
+                            for m in data::models_of(info.kind, Some(id)) {
                                 option { value: "{m.id}", {tr(&m.label)} }
                             }
                         }
@@ -437,8 +437,8 @@ fn EditAccount(open: Signal<bool>, info: AgentInfo, account: AgentAccount) -> El
                         Field { label: tr("Denk-Stufe"),
                             select { class: SELECT, value: "{effort}", onchange: move |e| effort.set(e.value()),
                                 option { value: "", selected: effort().is_empty(), {tr("Standard")} }
-                                for e in info.efforts.iter() {
-                                    option { value: "{e}", selected: *e == effort(), {effort_label(e)} }
+                                for e in data::efforts_of(info.kind, Some(id), &model()) {
+                                    option { value: "{e}", selected: e == effort(), {effort_label(&e)} }
                                 }
                             }
                         }

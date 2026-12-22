@@ -2,6 +2,7 @@
 //! Rückfrage und Hinweise von `notify_user`. In der macOS-App über die App (native Mitteilung,
 //! `window.__luNative`), im Browser über die Notification-API. Ein Klick öffnet den Thread.
 
+use crate::components::overlay::ToastKind;
 use crate::i18n::tr;
 use crate::util;
 use dioxus::prelude::*;
@@ -106,12 +107,14 @@ fn view_state(thread_id: i64) -> (bool, bool) {
 }
 
 /// Benachrichtigung je nach Modus: im Hintergrund als Mitteilung des Systems, im Vordergrund als
-/// Meldung in der App (`toast_in_app` = false, wenn die App schon selbst eine zeigt).
+/// Meldung in der App.
 pub fn send(thread_id: i64, title: &str, body: &str) {
-    send_with(thread_id, title, body, true)
+    send_with(thread_id, title, body, Some(ToastKind::Info))
 }
 
-pub fn send_with(thread_id: i64, title: &str, body: &str, toast_in_app: bool) {
+/// Benachrichtigung mit der Art der Meldung in der App (`None`, wenn die App schon selbst eine
+/// zeigt).
+pub fn send_with(thread_id: i64, title: &str, body: &str, toast_in_app: Option<ToastKind>) {
     let mode = *MODE.peek();
     let (focused, looking) = view_state(thread_id);
     match mode {
@@ -121,8 +124,8 @@ pub fn send_with(thread_id: i64, title: &str, body: &str, toast_in_app: bool) {
     }
     let body: String = body.chars().take(240).collect();
     if focused {
-        if toast_in_app {
-            crate::components::overlay::toast(format!("{title} – {body}"));
+        if let Some(kind) = toast_in_app {
+            crate::components::overlay::toast_thread(format!("{title} – {body}"), kind, thread_id);
         }
         return;
     }

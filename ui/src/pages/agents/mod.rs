@@ -9,6 +9,7 @@
 //! * `live` – Live-Ansicht: allen arbeitenden Agenten zusehen (Text und CLI), Knopf der Kopfzeile
 //! * `accounts`, `tools`, `chains` – Einstellungen (Konten, Werkzeuge, KI-Ketten)
 //! * `terminal`, `vt` – Terminal in reinem Rust (VT100-Interpreter)
+//! * `inbox` – offene Rückfragen aller Agenten (Startseite, Kopfzeile)
 //! * `icons`, `data` – Agent-Icons, gemeinsame Daten und Helfer
 
 mod accounts;
@@ -18,6 +19,7 @@ mod chat;
 mod composer;
 pub(crate) mod data;
 mod icons;
+mod inbox;
 mod lineage;
 mod live;
 mod notes;
@@ -30,6 +32,6 @@ mod vt;
 // Vertrag mit dem Bereich workspace (noch nicht alle dort eingebunden)
 #[allow(unused_imports)]
 pub use self::{
-    accounts::AccountsSettings, btw::{BtwPanel, BTW_OPEN}, chains::ChainsSettings, chat::{prefetch_messages, ChatView, PendingChat}, composer::{grid_ids, start_thread, Composer}, icons::AgentIcon, lineage::Lineage, live::{ActivityLine, Live, LiveButton}, terminal::{TerminalPane, TerminalView},
+    accounts::AccountsSettings, btw::{BtwPanel, BTW_OPEN}, chains::ChainsSettings, chat::{prefetch_messages, ChatView, PendingChat}, composer::{grid_ids, start_thread, Composer}, icons::AgentIcon, inbox::{asks_since, use_inbox, InboxButton, InboxSection}, lineage::Lineage, live::{ActivityLine, Live, LiveButton}, terminal::{TerminalPane, TerminalView},
     tools::ToolsSettings, usage::{refresh_usage, reload_usage, tz_offset, UsageBoard, UsageRing, USAGE}, notes::NotesPanel, data::{duration, model_label, use_agents, AGENTS},
 };

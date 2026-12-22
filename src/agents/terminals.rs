@@ -339,8 +339,7 @@ async fn open(state: &State<AppState>, user: CurrentUser, body: Json<TerminalOpe
 }
 
 /// `POST /threads/<id>/cli` – das CLI des Agenten im Terminal statt des Chats: im Arbeitsordner
-/// des Threads, mit dessen Konto und Modell; setzt die Sitzung des Threads fort (Grok kennt
-/// keine: neue Sitzung). Läuft schon eines für den Thread, kommt dieses zurück. `409`, solange ein
+/// des Threads, mit dessen Konto und Modell; setzt die Sitzung des Threads fort. Läuft schon eines für den Thread, kommt dieses zurück. `409`, solange ein
 /// Lauf arbeitet.
 #[post("/threads/<id>/cli", data = "<body>")]
 async fn open_cli(state: &State<AppState>, user: CurrentUser, id: i64, body: Json<TerminalSize>) -> AppResult<Json<TerminalInfo>> {
@@ -371,6 +370,9 @@ async fn open_cli(state: &State<AppState>, user: CurrentUser, id: i64, body: Jso
     let Some((program, _)) = tools::find_agent(state, kind) else {
         return Err(AppError::bad(format!("{} ist nicht installiert (Einstellungen → Werkzeuge).", kind.name())));
     };
+    if tools::outdated_grok(kind, &program) {
+        return Err(AppError::bad(tools::GROK_OUTDATED));
+    }
     let dir = crate::workspace::thread_workdir(state, id).await?;
     let mut lists = vec![env::base(state)];
     if let Some(aid) = t.account_id {
@@ -380,7 +382,7 @@ async fn open_cli(state: &State<AppState>, user: CurrentUser, id: i64, body: Jso
         }
     }
     lists.push(crate::workspace::agent_env(state, user.id()).await?);
-    let (args, extra) = cli_args(kind, &t, &dir);
+    let (args, extra) = cli_args(kind, &t);
     lists.push(extra);
     let b = body.into_inner();
     let size = (if b.cols > 0 { b.cols } else { 100 }, if b.rows > 0 { b.rows } else { 30 });
@@ -392,9 +394,9 @@ async fn open_cli(state: &State<AppState>, user: CurrentUser, id: i64, body: Jso
 
 /// Argumente und Umgebung für das CLI eines Threads: Sitzung fortsetzen, Modell, und Freigaben wie
 /// im Chat (ohne Rückfragen; „Nur lesen“: das CLI fragt bzw. lehnt Schreiben ab).
-fn cli_args(kind: AgentKind, t: &threads::ThreadRow, dir: &Path) -> (Vec<String>, Vec<(String, String)>) {
+fn cli_args(kind: AgentKind, t: &threads::ThreadRow) -> (Vec<String>, Vec<(String, String)>) {
     let session = (spec(kind).supports_resume && !t.provider_session_id.is_empty()).then(|| t.provider_session_id.clone());
-    let model = (!t.model.is_empty()).then(|| t.model.clone());
+    let model = Some(super::models::current(kind, &t.model)).filter(|m| !m.is_empty()).map(String::from);
     let mut args: Vec<String> = Vec::new();
     let mut env = Vec::new();
     match kind {
@@ -449,9 +451,14 @@ fn cli_args(kind: AgentKind, t: &threads::ThreadRow, dir: &Path) -> (Vec<String>
             env.push((var.into(), cfg.to_string()));
         }
         AgentKind::Grok => {
-            args.extend(["-d".into(), dir.to_string_lossy().into_owned()]);
+            if let Some(s) = session {
+                args.extend(["--resume".into(), s]);
+            }
             if let Some(m) = model {
                 args.extend(["-m".into(), m]);
+            }
+            if !t.read_only {
+                args.extend(["--permission-mode", "bypassPermissions", "--trust"].map(String::from));
             }
         }
     }

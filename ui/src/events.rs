@@ -3,7 +3,9 @@
 //! `PROJECTS`, `MESSAGES`, `CHANGES`, `PREVIEW` und zeigt Meldungen. Bricht die Verbindung ab,
 //! verbindet der Browser selbst neu.
 
+use crate::components::overlay::ToastKind;
 use crate::state;
+use dioxus::core::Runtime;
 use dioxus::prelude::*;
 use crate::i18n::{tr, trf};
 use lucode_shared::{HubEvent, ThreadStatus, ThreadSummary};
@@ -21,10 +23,13 @@ pub fn connect() {
         return;
     }
     let Ok(source) = web_sys::EventSource::new("/api/v1/events") else { return };
+    // Ereignisse kommen vom Browser, ausserhalb jeder Komponente: im Wurzel-Scope verarbeiten,
+    // sonst bricht alles ab, was dabei einen Hintergrund-Auftrag startet
+    let rt = Runtime::current();
     let handler = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
         if let Some(text) = e.data().as_string() {
             if let Ok(ev) = serde_json::from_str::<HubEvent>(&text) {
-                apply(ev);
+                rt.in_scope(ScopeId::ROOT, || apply(ev));
             }
         }
     });
@@ -59,7 +64,7 @@ fn apply(ev: HubEvent) {
             }
             if message.role == "question" && message.data.get("answer").is_none_or(|a| a.is_null()) && !known(&message) {
                 let title = thread_title(message.thread_id);
-                crate::notify::send(message.thread_id, &trf("Frage: {0}", &[&title]), &message.content);
+                crate::notify::send_with(message.thread_id, &trf("Frage: {0}", &[&title]), &message.content, Some(ToastKind::Question));
             }
             state::upsert_message(message)
         }
@@ -82,7 +87,7 @@ fn apply(ev: HubEvent) {
         HubEvent::TeamUpdated { project_id } => *state::TEAM_REV.write().entry(project_id).or_insert(0) += 1,
         HubEvent::Notice { text, error } => {
             if !error {
-                crate::notify::send_with(0, "luCode", &text, false);
+                crate::notify::send_with(0, "luCode", &text, None);
             }
             if error {
                 crate::components::overlay::toast_error(text);
@@ -113,7 +118,9 @@ fn notify_status(before: Option<ThreadStatus>, t: &ThreadSummary) {
             let text = if t.resume_auto { tr("Rate-Limit erreicht – macht danach automatisch weiter.") } else { tr("Rate-Limit erreicht.") };
             crate::notify::send(t.id, &trf("Pause: {0}", &[&t.title]), &text)
         }
-        ThreadStatus::Error => crate::notify::send(t.id, &trf("Fehler: {0}", &[&t.title]), &tr("Der Lauf ist mit einem Fehler beendet.")),
+        ThreadStatus::Error => {
+            crate::notify::send_with(t.id, &trf("Fehler: {0}", &[&t.title]), &tr("Der Lauf ist mit einem Fehler beendet."), Some(ToastKind::Error))
+        }
         _ => {}
     }
 }

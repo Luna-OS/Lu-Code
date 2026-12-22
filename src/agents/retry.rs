@@ -50,6 +50,14 @@ pub fn is_transient(text: &str) -> bool {
         || regex::Regex::new(r"\b(?:api error|status|error|code)[: ]+50[0234]\b").is_ok_and(|re| re.is_match(&t))
 }
 
+/// Kennt das CLI die Sitzung des Threads nicht mehr? (Claude Code, Codex, Gemini, OpenCode/Kilo, Grok)
+pub fn is_lost_session(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["no conversation found with session id", "no rollout found for thread", "error resuming session", "session not found", "no session found with id"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
 /// Kurzform der Meldung für den Hinweis im Chat (erste Zeile, ohne die Ratschläge des CLIs).
 pub fn short(text: &str) -> String {
     let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
@@ -58,6 +66,22 @@ pub fn short(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lost_sessions() {
+        // Meldungen der echten CLIs (Dezember 2026)
+        for m in [
+            "No conversation found with session ID: 01a29ef8-db35-73c3-9329-000000000000",
+            "Codex wurde mit Code 1 beendet:\nError: thread/resume: thread/resume failed: no rollout found for thread id 01a2 (code -32600)",
+            "Gemini CLI wurde mit Code 42 beendet:\nError resuming session: No previous sessions found for this project.",
+            "OpenCode wurde mit Code 1 beendet:\nError: Session not found",
+            "No session found with ID: 01a2. Sessions saved to the session registry weren't searched",
+        ] {
+            assert!(super::is_lost_session(m), "{m}");
+        }
+        assert!(!super::is_lost_session("Request timed out"));
+        assert!(!super::is_lost_session("Nicht angemeldet"));
+    }
+
     use super::*;
 
     #[test]

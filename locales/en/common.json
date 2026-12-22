@@ -79,5 +79,7 @@
   "Rate-Limit erreicht.": "Rate limit reached.",
   "Wenn ich woanders bin": "When I'm elsewhere",
   "Wenn luCode im Hintergrund ist oder ein anderer Thread offen ist.": "When luCode is in the background or another thread is open.",
-  "{0} Zeilen hinzugefügt, {1} entfernt": "{0} lines added, {1} removed"
+  "{0} Zeilen hinzugefügt, {1} entfernt": "{0} lines added, {1} removed",
+  "Strg": "Ctrl",
+  "Umschalt": "Shift"
 }

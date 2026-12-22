@@ -2,6 +2,7 @@
 //! Dropdown Menu, Toast), der Zustand liegt hier in Dioxus-Signalen statt in eingeschleustem
 //! JavaScript. Ersetzt überall die Browser-Popups (`confirm`, `alert`, `prompt`).
 
+use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use futures_channel::oneshot;
 use std::cell::RefCell;
@@ -161,11 +162,21 @@ pub fn ConfirmHost() -> Element {
 
 // ------------------------------------------------------------------ Meldungen
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum ToastKind {
+    Info,
+    /// Ein Agent fragt etwas
+    Question,
+    Error,
+}
+
 #[derive(Clone, PartialEq)]
 struct Toast {
     id: u64,
     text: String,
-    error: bool,
+    kind: ToastKind,
+    /// Klick öffnet diesen Thread
+    thread: Option<i64>,
     /// Wird gerade ausgeblendet (Animation läuft, danach entfernt)
     leaving: bool,
 }
@@ -176,15 +187,18 @@ static NEXT: GlobalSignal<u64> = Signal::global(|| 0);
 /// Dauer der Ausblende-Animation (muss zu `toast-out` in tailwind.css passen).
 const LEAVE_MS: u32 = 220;
 
-fn push(text: String, error: bool) {
+/// Zeitgeber laufen im Wurzel-Scope: Meldungen kommen auch aus Live-Ereignissen (ausserhalb jeder
+/// Komponente – `spawn` riss dort die ganze Oberfläche mit, z. B. wenn ein Agent in einem anderen
+/// Thread fertig wurde), und die Seite, die eine Meldung zeigt, kann vorher verschwinden.
+fn push(text: String, kind: ToastKind, thread: Option<i64>) {
     let id = {
         let mut n = NEXT.write();
         *n += 1;
         *n
     };
-    TOASTS.write().push(Toast { id, text, error, leaving: false });
-    spawn(async move {
-        gloo_timers::future::TimeoutFuture::new(if error { 7000 } else { 3500 }).await;
+    TOASTS.write().push(Toast { id, text, kind, thread, leaving: false });
+    spawn_forever(async move {
+        gloo_timers::future::TimeoutFuture::new(if kind == ToastKind::Info { 3500 } else { 7000 }).await;
         dismiss(id);
     });
 }
@@ -197,7 +211,7 @@ fn dismiss(id: u64) {
         found = true;
     }
     if found {
-        spawn(async move {
+        spawn_forever(async move {
             gloo_timers::future::TimeoutFuture::new(LEAVE_MS).await;
             TOASTS.write().retain(|t| t.id != id);
         });
@@ -206,12 +220,17 @@ fn dismiss(id: u64) {
 
 /// Kurze Meldung unten rechts.
 pub fn toast(text: impl Into<String>) {
-    push(text.into(), false);
+    push(text.into(), ToastKind::Info, None);
 }
 
 /// Fehlermeldung (bleibt länger stehen).
 pub fn toast_error(text: impl std::fmt::Display) {
-    push(text.to_string(), true);
+    push(text.to_string(), ToastKind::Error, None);
+}
+
+/// Meldung zu einem Thread – ein Klick öffnet ihn.
+pub fn toast_thread(text: impl Into<String>, kind: ToastKind, thread: i64) {
+    push(text.into(), kind, Some(thread));
 }
 
 #[component]
@@ -221,18 +240,34 @@ pub fn Toaster() -> Element {
             for t in TOASTS.read().iter().cloned() {
                 div {
                     key: "{t.id}",
-                    role: if t.error { "alert" } else { "status" },
+                    role: if t.kind == ToastKind::Error { "alert" } else { "status" },
                     class: format!(
                         "pointer-events-auto flex items-start gap-3 rounded-xl border bg-popover px-4 py-3 text-sm text-popover-foreground shadow-lg {} {}",
-                        if t.error { "border-destructive/40" } else { "" },
+                        match t.kind {
+                            ToastKind::Error => "border-destructive/40",
+                            ToastKind::Question => "border-info/40",
+                            ToastKind::Info => "",
+                        },
                         if t.leaving { "animate-toast-out" } else { "animate-toast-in" },
                     ),
-                    if t.error {
-                        icons::CircleAlert { class: "mt-0.5 size-4 shrink-0 text-destructive" }
-                    } else {
-                        icons::Check { class: "mt-0.5 size-4 shrink-0 text-muted-foreground" }
+                    match t.kind {
+                        ToastKind::Error => rsx! { icons::CircleAlert { class: "mt-0.5 size-4 shrink-0 text-destructive" } },
+                        ToastKind::Question => rsx! { icons::MessageCircleQuestion { class: "mt-0.5 size-4 shrink-0 text-info" } },
+                        ToastKind::Info => rsx! { icons::Check { class: "mt-0.5 size-4 shrink-0 text-muted-foreground" } },
                     }
-                    span { class: "flex-1", "{t.text}" }
+                    if let Some(thread) = t.thread {
+                        button {
+                            class: "line-clamp-4 min-w-0 flex-1 cursor-pointer text-left hover:underline",
+                            title: tr("Thread öffnen"),
+                            onclick: move |_| {
+                                dismiss(t.id);
+                                *crate::notify::OPEN_THREAD.write() = Some(thread);
+                            },
+                            "{t.text}"
+                        }
+                    } else {
+                        span { class: "min-w-0 flex-1", "{t.text}" }
+                    }
                     button {
                         class: "text-muted-foreground hover:text-foreground",
                         onclick: move |_| dismiss(t.id),

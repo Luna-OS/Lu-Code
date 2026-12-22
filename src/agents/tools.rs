@@ -74,8 +74,8 @@ pub fn find(state: &AppState, key: &str, programs: &[&str]) -> Option<(PathBuf, 
 
 /// Programm nur unter den von luCode installierten Werkzeugen suchen.
 fn find_in_tools(tools: &Path, programs: &[&str]) -> Option<PathBuf> {
-    // Windows: npm legt die Programme direkt in den Prefix (ohne bin/)
-    for dir in [tools.join("npm").join("bin"), tools.join("npm"), tools.join("bin")] {
+    // Windows: npm legt die Programme direkt in den Prefix (ohne bin/), Grok seines in `GROK_HOME`
+    for dir in [grok_home(tools).join("bin"), tools.join("npm").join("bin"), tools.join("npm"), tools.join("bin")] {
         for prog in programs {
             for name in crate::platform::program_names(prog) {
                 let p = dir.join(name);
@@ -86,6 +86,47 @@ fn find_in_tools(tools: &Path, programs: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Früheres Grok-CLI (nicht von xAI) – bis luCode 1.1.5. Es heisst ebenfalls `grok`, versteht aber
+/// andere Argumente; vor der Installation des offiziellen CLIs muss es weg.
+const GROK_OLD: &str = "@vibe-kit/grok-cli";
+
+pub const GROK_OUTDATED: &str =
+    "luCode nutzt jetzt das offizielle Grok-CLI von xAI (Anmeldung mit dem Grok-Konto, Sitzungen, Denk-Stufen). Bitte „Grok CLI“ unter Einstellungen → Werkzeuge einmal aktualisieren.";
+
+/// Ist das gefundene Programm noch das frühere Grok-CLI ([`GROK_OLD`])?
+pub fn outdated_grok(kind: AgentKind, bin: &Path) -> bool {
+    if kind != AgentKind::Grok {
+        return false;
+    }
+    let old = |s: &str| s.replace('\\', "/").contains(GROK_OLD);
+    // Unix: Link ins Paket, Windows: Shim (`grok.cmd`), der das Skript des Pakets nennt
+    std::fs::canonicalize(bin).is_ok_and(|p| old(&p.to_string_lossy()))
+        || bin.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd")) && std::fs::read_to_string(bin).is_ok_and(|t| old(&t))
+}
+
+/// `GROK_HOME` während der Installation von Grok. Das Paket legt sein Programm (rund 220 MB) dort ab –
+/// ohne eigenen Ordner landete es im `~/.grok` des Benutzers.
+fn grok_home(tools: &Path) -> PathBuf {
+    tools.join("grok")
+}
+
+/// Nach der Installation von Grok aufräumen. Unter Unix startet npm das Programm neben dem Paket,
+/// `GROK_HOME` ist eine zweite Kopie und kann weg. Unter Windows bleibt `bin/grok.exe` (das startet
+/// luCode, ohne Umweg über node); die weiteren Kopien `grok-<version>.exe` und `gork…` nicht.
+fn tidy_grok(tools: &Path) {
+    let home = grok_home(tools);
+    if !cfg!(windows) {
+        let _ = std::fs::remove_dir_all(home);
+        return;
+    }
+    for f in std::fs::read_dir(home.join("bin")).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with("grok-") || name.starts_with("gork") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
 }
 
 /// Programm einer Agent-Art.
@@ -123,7 +164,10 @@ pub fn extract_version(text: &str) -> String {
 }
 
 fn forget_versions(state: &AppState) {
-    runtime::get(state).versions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let rt = runtime::get(state);
+    rt.versions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // Neue Version, vielleicht neue Modelle
+    rt.models.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 // ------------------------------------------------------------------ Liste
@@ -171,11 +215,8 @@ async fn info(state: &AppState, def: &ToolDef) -> ToolInfo {
 /// `GET /tools` – CLIs und Docker mit Version und Herkunft.
 #[get("/tools")]
 async fn list(state: &State<AppState>, _user: CurrentUser) -> Json<Vec<ToolInfo>> {
-    let mut out = Vec::new();
-    for d in defs() {
-        out.push(info(state, &d).await);
-    }
-    Json(out)
+    let defs: Vec<ToolDef> = defs().into_iter().collect();
+    Json(futures::future::join_all(defs.iter().map(|d| info(state, d))).await)
 }
 
 /// `GET /tools/latest` – neueste Versionen (npm bzw. download.docker.com).
@@ -328,6 +369,10 @@ async fn install_npm(state: &AppState, job: &Job, package: &str, programs: &[&st
         format!("--allow-scripts={package}"),
         spec.clone(),
     ];
+    let grok = package == super::kinds::spec(AgentKind::Grok).package;
+    if grok {
+        remove_old_grok(state, job, &npm, &prefix).await?;
+    }
     job.line(&format!("$ npm install -g --prefix {} {spec}", prefix.display()));
     let mut cmd = crate::platform::command(npm);
     cmd.args(&args)
@@ -338,6 +383,9 @@ async fn install_npm(state: &AppState, job: &Job, package: &str, programs: &[&st
         .kill_on_drop(true);
     super::env::apply_base(&mut cmd, state);
     cmd.env("npm_config_update_notifier", "false").env("NO_COLOR", "1");
+    if grok {
+        cmd.env("GROK_HOME", grok_home(&state.config.tools_dir()));
+    }
     let mut child = cmd.spawn().map_err(|e| format!("npm startet nicht: {e}"))?;
     let out = child.stdout.take();
     let err = child.stderr.take();
@@ -358,6 +406,9 @@ async fn install_npm(state: &AppState, job: &Job, package: &str, programs: &[&st
         Ok(s) => return Err(format!("npm endete mit Code {}.", s.code().unwrap_or(-1))),
         Err(e) => return Err(e.to_string()),
     }
+    if grok {
+        tidy_grok(&state.config.tools_dir());
+    }
     // npm kann Erfolg melden, ohne dass das Programm da ist – nachsehen statt „Fertig“ zu melden
     let bin = find_in_tools(&state.config.tools_dir(), programs)
         .ok_or_else(|| format!("npm meldet Erfolg, aber {} fehlt in {}.", programs[0], prefix.display()))?;
@@ -368,6 +419,24 @@ async fn install_npm(state: &AppState, job: &Job, package: &str, programs: &[&st
         job.line(&format!("Achtung: {} antwortet nicht auf --version – startet das Programm?", programs[0]));
     }
     Ok(())
+}
+
+/// Das frühere Grok-CLI ([`GROK_OLD`]) entfernen: Beide heissen `grok`, npm bricht sonst mit
+/// „EEXIST“ ab.
+async fn remove_old_grok(state: &AppState, job: &Job, npm: &Path, prefix: &Path) -> Result<(), String> {
+    // Windows: node_modules liegt direkt im Prefix
+    if ![prefix.join("lib"), prefix.to_path_buf()].iter().any(|d| d.join("node_modules").join(GROK_OLD).is_dir()) {
+        return Ok(());
+    }
+    job.line(&format!("$ npm uninstall -g --prefix {} {GROK_OLD}", prefix.display()));
+    let mut cmd = crate::platform::command(npm);
+    cmd.args(["uninstall", "-g", "--prefix"]).arg(prefix).args(["--no-fund", "--no-audit", GROK_OLD]).stdin(Stdio::null()).kill_on_drop(true);
+    super::env::apply_base(&mut cmd, state);
+    match tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
+        Ok(Ok(o)) if o.status.success() => Ok(()),
+        Ok(Ok(o)) => Err(format!("Das frühere Grok-CLI liess sich nicht entfernen: {}", String::from_utf8_lossy(&o.stderr).trim())),
+        _ => Err("Das frühere Grok-CLI liess sich nicht entfernen.".into()),
+    }
 }
 
 // ------------------------------------------------------------------ Node.js

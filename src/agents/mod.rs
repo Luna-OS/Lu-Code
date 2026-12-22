@@ -7,6 +7,7 @@
 //! `start()` läuft einmal nach dem Start.
 //!
 //! * [`kinds`] – Agent-Arten (Programme, Modelle, Stufen, Anmeldearten), `GET /agents`
+//! * [`models`] – Modelle der Agenten, vom CLI selbst gelistet
 //! * [`tools`] – CLIs und Docker CLI installieren, Programme finden
 //! * [`accounts`] – Agent-Konten mit eigenem Home, Anmeldung, Status
 //! * [`threads`] – Threads, Nachrichten, Wechsel von Agent/Konto/Modell
@@ -34,6 +35,7 @@ pub mod gitgateway;
 pub mod kinds;
 pub mod mcp;
 pub mod messages;
+pub mod models;
 pub mod notes;
 pub mod parse;
 pub mod questions;

@@ -578,10 +578,10 @@ fn EditorBody(bot: Bot, tab: EditTab) -> Element {
                                 class: SELECT,
                                 onchange: move |e: FormEvent| model.set(e.value()),
                                 option { value: "", selected: model().is_empty(), {tr("Standard")} }
-                                for m in info.as_ref().map(|i| i.models.clone()).unwrap_or_default() {
-                                    option { key: "{m.id}", value: "{m.id}", selected: m.id == model(), "{m.label}" }
+                                for m in crate::pages::agents::data::models_of(agent(), account()) {
+                                    option { key: "{m.id}", value: "{m.id}", selected: m.id == model(), {tr(&m.label)} }
                                 }
-                                if !model().is_empty() && !info.as_ref().is_some_and(|i| i.models.iter().any(|m| m.id == model())) {
+                                if !model().is_empty() && !crate::pages::agents::data::models_of(agent(), account()).iter().any(|m| m.id == model()) {
                                     option { value: "{model}", selected: true, "{model}" }
                                 }
                             }
@@ -592,7 +592,7 @@ fn EditorBody(bot: Bot, tab: EditTab) -> Element {
                                     class: SELECT,
                                     onchange: move |e: FormEvent| effort.set(e.value()),
                                     option { value: "", selected: effort().is_empty(), {tr("Standard")} }
-                                    for x in info.as_ref().map(|i| i.efforts.clone()).unwrap_or_default() {
+                                    for x in crate::pages::agents::data::efforts_of(agent(), account(), &model()) {
                                         option { key: "{x}", value: "{x}", selected: x == effort(), {crate::pages::agents::data::effort_label(&x)} }
                                     }
                                 }

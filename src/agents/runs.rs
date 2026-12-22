@@ -53,6 +53,12 @@ const CLAUDE_READ_ONLY_TOOLS: &[&str] = &[
 /// Längste Eingabe als Programmargument (Linux: 128 KiB je Argument).
 const MAX_ARG_PROMPT: usize = 100_000;
 
+/// Hinweis im Chat, wenn ein Lauf ohne die alte Sitzung neu beginnt.
+pub const SESSION_LOST: &str = "Der Agent hatte die alte Sitzung nicht mehr – er macht mit dem Verlauf dieses Chats weiter";
+
+/// Werkzeuge von Grok für „Nur lesen“.
+const GROK_READ_ONLY_TOOLS: &str = "read_file,grep,list_dir,web_search,web_fetch";
+
 /// Lauf starten: Benutzernachricht speichern, Lauf anlegen (Warteschlange), Prozess im
 /// Hintergrund. Liefert die Lauf-ID.
 pub async fn start(state: &AppState, thread_id: i64, text: &str, attachment_ids: &[String]) -> AppResult<i64> {
@@ -367,6 +373,12 @@ impl Job {
         if let Some(sid) = &w.session {
             sqlx::query("UPDATE threads SET provider_session_id = ? WHERE id = ?").bind(sid).bind(self.thread_id).execute(&state.db).await?;
         }
+        // Rate-Limit: erst das Weitermachen planen (fragt evtl. die Limits des Kontos ab), dann den
+        // Status setzen – sonst steht der Thread solange als „Fehler“ statt als „Pause“ da
+        let planned = match &outcome {
+            Outcome::Failed(e) => super::resume::after_failure(state, self.thread_id, self.run_id, e).await,
+            _ => Ok(()),
+        };
         sqlx::query("UPDATE threads SET status = ?, unread = ?, updated_at = ?, last_activity_at = ? WHERE id = ?")
             .bind(thread_status.key())
             .bind(unread)
@@ -375,8 +387,8 @@ impl Job {
             .bind(self.thread_id)
             .execute(&state.db)
             .await?;
+        planned?;
         match &outcome {
-            Outcome::Failed(e) => super::resume::after_failure(state, self.thread_id, self.run_id, e).await?,
             Outcome::Done => {
                 sqlx::query("UPDATE threads SET resume_attempts = 0 WHERE id = ?").bind(self.thread_id).execute(&state.db).await?;
                 // Fertig und nichts mehr in der Warteschlange: Subagenten werden nicht mehr gebraucht
@@ -386,23 +398,33 @@ impl Job {
                 let t = threads::row(state, self.thread_id).await?;
                 super::subagents::close_if_orphaned(state, &t).await?;
             }
-            Outcome::Stopped | Outcome::Interrupted => {}
+            Outcome::Failed(_) | Outcome::Stopped | Outcome::Interrupted => {}
         }
         Ok(())
     }
 
-    /// [`Self::execute`]; bricht das CLI mit einem Verbindungsfehler ab („Request timed out“),
+    /// [`Self::execute`]; hat das CLI die Sitzung des Threads nicht mehr, einmal ohne sie mit dem
+    /// Verlauf aus luCode. Bricht das CLI mit einem Verbindungsfehler ab („Request timed out“),
     /// nach einer kurzen Pause neu – höchstens [`super::retry::DELAYS`]-mal. Stopp und Zwischenruf
     /// beenden das Warten.
     async fn execute_with_retries(&mut self, rundir: &Path, w: &mut Writer) -> Outcome {
         let delays = super::retry::DELAYS;
         let mut attempt = 0;
+        let mut restarted = false;
         loop {
             let outcome = match self.execute(rundir, w).await {
                 Ok(o) => o,
                 Err(e) => Outcome::Failed(e.to_string()),
             };
             let Outcome::Failed(error) = &outcome else { return outcome };
+            if !restarted && super::retry::is_lost_session(error) {
+                restarted = true;
+                match self.forget_session(w).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("Lauf {}: Neustart ohne Sitzung nicht möglich: {e}", self.run_id),
+                }
+            }
             let Some(&delay) = delays.get(attempt) else { return outcome };
             if !super::retry::is_transient(error) {
                 return outcome;
@@ -434,28 +456,12 @@ impl Job {
     async fn prepare_retry(&self, w: &mut Writer, error: &str, attempt: usize, attempts: usize, delay: u64) -> AppResult<()> {
         let state = &self.state;
         w.next_attempt().await?;
-        let rows: Vec<(i64, Option<i64>, String, String)> =
-            sqlx::query_as("SELECT id, run_id, role, content FROM messages WHERE thread_id = ? ORDER BY id DESC LIMIT 4")
-                .bind(self.thread_id)
-                .fetch_all(&state.db)
-                .await?;
-        let mut from = None;
-        for (id, run_id, role, content) in &rows {
-            let ours = *run_id == Some(self.run_id);
-            let cli_error = match role.as_str() {
-                "error" => super::retry::is_transient(content),
-                "assistant" => content.trim() == error.trim(),
-                _ => false,
-            };
-            if !(ours && cli_error) {
-                break;
-            }
-            from = Some(*id);
-        }
-        if let Some(from) = from {
-            sqlx::query("DELETE FROM messages WHERE thread_id = ? AND run_id = ? AND id >= ?").bind(self.thread_id).bind(self.run_id).bind(from).execute(&state.db).await?;
-            crate::hub::publish(state, w.user_id, lucode_shared::HubEvent::MessagesRemoved { thread_id: self.thread_id, from_id: from });
-        }
+        self.remove_last(w, |role, content| match role {
+            "error" => super::retry::is_transient(content),
+            "assistant" => content.trim() == error.trim(),
+            _ => false,
+        })
+        .await?;
         let data = messages::jv(&SystemData {
             kind: "retry".into(),
             resets_at: Some(now() + delay as i64),
@@ -468,6 +474,40 @@ impl Job {
         Ok(())
     }
 
+    /// Das CLI kennt die Sitzung des Threads nicht mehr (alte Sitzungen räumen die CLIs selbst auf,
+    /// Claude Code z. B. nach 30 Tagen): Sitzung vergessen, damit der nächste Aufruf neu beginnt
+    /// und den Verlauf mitbekommt. `false` = der Thread hatte gar keine.
+    async fn forget_session(&mut self, w: &mut Writer) -> AppResult<bool> {
+        let state = &self.state;
+        if !w.had_session {
+            return Ok(false);
+        }
+        tracing::info!("Lauf {}: Sitzung nicht mehr vorhanden, neuer Anfang mit dem Verlauf", self.run_id);
+        w.next_attempt().await?;
+        w.session = None;
+        self.continue_session = false;
+        sqlx::query("UPDATE threads SET provider_session_id = '' WHERE id = ?").bind(self.thread_id).execute(&state.db).await?;
+        self.remove_last(w, |role, content| matches!(role, "error" | "system") && super::retry::is_lost_session(content)).await?;
+        messages::insert(state, w.user_id, self.thread_id, Some(self.run_id), "system", SESSION_LOST, &messages::jv(&SystemData::of("notice"))).await?;
+        Ok(true)
+    }
+
+    /// Letzte Nachrichten dieses Laufs entfernen, solange `gone(Rolle, Inhalt)` zutrifft.
+    async fn remove_last(&self, w: &Writer, gone: impl Fn(&str, &str) -> bool) -> AppResult<()> {
+        let state = &self.state;
+        let rows: Vec<(i64, Option<i64>, String, String)> =
+            sqlx::query_as("SELECT id, run_id, role, content FROM messages WHERE thread_id = ? ORDER BY id DESC LIMIT 4")
+                .bind(self.thread_id)
+                .fetch_all(&state.db)
+                .await?;
+        let from = rows.iter().take_while(|(_, run_id, role, content)| *run_id == Some(self.run_id) && gone(role, content)).last().map(|(id, ..)| *id);
+        if let Some(from) = from {
+            sqlx::query("DELETE FROM messages WHERE thread_id = ? AND run_id = ? AND id >= ?").bind(self.thread_id).bind(self.run_id).bind(from).execute(&state.db).await?;
+            crate::hub::publish(state, w.user_id, lucode_shared::HubEvent::MessagesRemoved { thread_id: self.thread_id, from_id: from });
+        }
+        Ok(())
+    }
+
     async fn execute(&mut self, rundir: &Path, w: &mut Writer) -> AppResult<Outcome> {
         let state = self.state.clone();
         let t = threads::row(&state, self.thread_id).await?;
@@ -477,6 +517,9 @@ impl Job {
         let Some((bin, _)) = tools::find_agent(&state, kind) else {
             return Ok(Outcome::Failed(format!("{} ist nicht installiert (Einstellungen → Werkzeuge).", kind.name())));
         };
+        if tools::outdated_grok(kind, &bin) {
+            return Ok(Outcome::Failed(tools::GROK_OUTDATED.into()));
+        }
         let workdir = crate::workspace::thread_workdir(&state, self.thread_id).await?;
         w.workdirs = vec![workdir.to_string_lossy().into_owned()];
         if let Ok(c) = tokio::fs::canonicalize(&workdir).await {
@@ -507,13 +550,14 @@ impl Job {
                 .into_iter()
                 .filter_map(|a| a.mcp().map(|(url, token)| Forge { name: a.server_name(), url, token }))
                 .collect(),
-            // Claude Code lädt MCP-Werkzeuge bei Bedarf (Tool Search) – die anderen CLIs alle vorab
+            // Claude Code und Grok laden MCP-Werkzeuge bei Bedarf (Tool Search) – die anderen CLIs alle vorab
             gateway: !uses_tool_search(kind),
             // Eigene MCP-Server des Benutzers (Einstellungen → MCP-Server, z. B. Luma)
             extra: crate::extras::mcp::servers(&state, t.user_id).await,
         };
 
         let resume = if spec(kind).supports_resume && !t.provider_session_id.is_empty() { Some(t.provider_session_id.clone()) } else { None };
+        w.had_session = resume.is_some();
         // Neuer Versuch nach einem Verbindungsfehler: Nachricht und Anhänge sind schon in der Sitzung
         let continuing = self.continue_session && resume.is_some();
         let prompt = if continuing { super::retry::PROMPT } else { self.prompt.as_str() };
@@ -799,6 +843,9 @@ async fn side_run(state: &AppState, t: ThreadRow, workdir: &Path, prompt: &str, 
     let Some((bin, _)) = tools::find_agent(state, kind) else {
         return Err(AppError::bad(format!("{} ist nicht installiert.", kind.name())));
     };
+    if tools::outdated_grok(kind, &bin) {
+        return Err(AppError::bad(tools::GROK_OUTDATED));
+    }
     let rundir = state.config.tmp_dir().join("oneshot").join(uuid::Uuid::new_v4().simple().to_string());
     tokio::fs::create_dir_all(&rundir).await?;
     accounts::ensure_home(state, acc.id).await?;
@@ -1034,6 +1081,8 @@ pub struct Writer {
     /// Zuletzt gesehener Inhalt bearbeiteter Dateien (Agenten, die erst nach dem Ändern melden)
     seen: HashMap<PathBuf, String>,
     pub session: Option<String>,
+    /// Setzt der laufende Aufruf eine Sitzung fort?
+    had_session: bool,
     /// Verbrauch (Tokens, Kosten) aus den Ereignissen des CLIs
     pub tally: Tally,
     /// Zuletzt gespeicherter Verbrauch (während des Laufs alle paar Sekunden)
@@ -1059,6 +1108,7 @@ impl Writer {
             pre: HashMap::new(),
             seen: HashMap::new(),
             session: None,
+            had_session: false,
             tally: Tally::default(),
             usage_saved: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             errors: 0,
@@ -1279,6 +1329,8 @@ impl Writer {
                     _ => None,
                 };
                 self.pre.remove(&id);
+                // Meldungen nennen Dateien mit vollem Pfad: wie überall im Chat relativ zeigen
+                let output = if error { super::parse::short_paths(&output, &self.workdirs) } else { output };
                 if let Some((m, call)) = self.tools.get_mut(&id) {
                     call.output = clip(&super::parse::strip_ansi(&output), 6000);
                     call.status = if error { "error".into() } else { "ok".into() };
@@ -1475,7 +1527,7 @@ pub struct Invocation {
 
 /// CLIs, die viele MCP-Werkzeuge erst bei Bedarf laden.
 pub fn uses_tool_search(kind: AgentKind) -> bool {
-    kind == AgentKind::Claude
+    matches!(kind, AgentKind::Claude | AgentKind::Grok)
 }
 
 /// Hinweise zu den verbundenen Git-Plattformen (auch für Gespräche mit Bots).
@@ -1735,8 +1787,7 @@ async fn invocation(state: &AppState, ctx: &Ctx<'_>) -> AppResult<Invocation> {
             }
             let mut cfg = Vec::new();
             if let Some(e) = effort {
-                // Codex kennt „xhigh“ bei allen aktuellen Modellen, „max“ nur bei manchen
-                let e = if e == "max" { "xhigh" } else { e };
+                let e = super::models::codex_effort(state, ctx.acc, &t.model, e).await;
                 cfg.push(format!("model_reasoning_effort=\"{e}\""));
             }
             if ro {
@@ -1865,12 +1916,31 @@ async fn invocation(state: &AppState, ctx: &Ctx<'_>) -> AppResult<Invocation> {
             args.push(full_prompt(ctx, new_session, &[]));
         }
         AgentKind::Grok => {
-            grok_settings(ctx.workdir, ctx.mcp).await;
-            args.extend(["-d".into(), ctx.workdir.to_string_lossy().into_owned()]);
-            if !t.model.is_empty() {
-                args.extend(["-m".into(), t.model.clone()]);
+            grok_config(ctx.acc, state, ctx.mcp.direct_git(), &ctx.mcp.extra).await?;
+            remove_old_grok_settings(ctx.workdir).await;
+            let file = ctx.rundir.join("prompt.md");
+            tokio::fs::write(&file, full_prompt(ctx, false, &all_paths)).await?;
+            args.extend(["--prompt-file".into(), file.to_string_lossy().into_owned()]);
+            args.extend(["--output-format", "streaming-messages-json", "--include-partial-messages"].map(String::from));
+            if ro {
+                // Nur lesende Werkzeuge; MCP-Server aus der Konfiguration des Kontos sind gesperrt
+                args.extend(["--permission-mode", "default", "--tools", GROK_READ_ONLY_TOOLS, "--deny", "MCPTool"].map(String::from));
+            } else {
+                // `--trust`: sonst liest Grok die AGENTS.md des Projekts nicht. Rückfragen laufen
+                // über lucode ask_user (das eingebaute Werkzeug hätte hier niemanden zum Fragen)
+                args.extend(["--permission-mode", "bypassPermissions", "--trust", "--disallowed-tools", "ask_user_question"].map(String::from));
             }
-            args.extend(["-p".into(), full_prompt(ctx, true, &all_paths)]);
+            let model = super::models::current(AgentKind::Grok, &t.model);
+            if !model.is_empty() {
+                args.extend(["-m".into(), model.into()]);
+            }
+            if let Some(e) = effort {
+                args.extend(["--effort".into(), e.into()]);
+            }
+            if let Some(sid) = &ctx.resume {
+                args.extend(["--resume".into(), sid.clone()]);
+            }
+            args.push(format!("--rules={}", ctx.hint));
         }
     }
     Ok(Invocation { args, stdin, env })
@@ -1953,66 +2023,90 @@ async fn gemini_settings(acc: &AccountRow, state: &AppState, forges: &[Forge], e
     Ok(())
 }
 
-/// Grok CLI liest MCP-Server nur aus `.grok/settings.json` im Arbeitsordner. Nur anlegen,
-/// wenn die Datei fehlt oder von luCode stammt, und in `.git/info/exclude` eintragen.
-async fn grok_settings(workdir: &Path, mcp: &Mcp) {
-    let dir = workdir.join(".grok");
-    let path = dir.join("settings.json");
-    if let Ok(t) = tokio::fs::read_to_string(&path).await {
-        if !t.contains("\"lucode\"") {
-            return;
-        }
+/// Grok liest MCP-Server aus `config.toml` im Home des Kontos: dort die Server eintragen (Adresse
+/// und Token von luCode je Lauf über die Umgebung). Alles andere in der Datei bleibt, wie es ist.
+async fn grok_config(acc: &AccountRow, state: &AppState, forges: &[Forge], extra: &[ExtraMcp]) -> AppResult<()> {
+    let dir = accounts::home(state, acc.id).join(".grok");
+    let path = dir.join("config.toml");
+    // Namen der eigenen Server vom letzten Lauf (um gelöschte wieder zu entfernen)
+    let managed = dir.join("lucode-mcp.json");
+    let previous: Vec<String> = tokio::fs::read(&managed).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let old = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+    // Nicht lesbar (z. B. TOML 1.1): nicht überschreiben
+    let Some(new) = with_grok_servers(&old, forges, extra, &previous) else { return Ok(()) };
+    if new != old {
+        tokio::fs::create_dir_all(&dir).await?;
+        // Atomar ersetzen: mehrere Läufe desselben Kontos lesen die Datei gleichzeitig
+        let tmp = dir.join(format!(".config-{}.toml", uuid::Uuid::new_v4().simple()));
+        tokio::fs::write(&tmp, new).await?;
+        tokio::fs::rename(&tmp, &path).await?;
     }
-    let mut servers = serde_json::Map::new();
-    servers.insert(
-        "lucode".into(),
-        json!({"name": "lucode", "transport": {"type": "http", "url": mcp.url, "headers": {"Authorization": format!("Bearer {}", mcp.token)}}}),
-    );
-    for f in mcp.direct_git() {
-        servers.insert(
-            f.name.into(),
-            json!({"name": f.name, "transport": {"type": "http", "url": f.url, "headers": {"Authorization": format!("Bearer {}", f.token)}}}),
-        );
+    let names: Vec<&str> = extra.iter().map(|e| e.name.as_str()).collect();
+    if previous != names {
+        let _ = tokio::fs::write(&managed, serde_json::to_vec(&names).unwrap_or_default()).await;
     }
-    for e in &mcp.extra {
-        let transport = match &e.server {
-            ExtraKind::Stdio { command, args, env } => json!({"type": "stdio", "command": command, "args": args, "env": obj(env)}),
-            ExtraKind::Http { url, headers } => json!({"type": "http", "url": url, "headers": obj(headers)}),
-        };
-        servers.insert(e.name.clone(), json!({"name": e.name, "transport": transport}));
-    }
-    if tokio::fs::create_dir_all(&dir).await.is_err() {
-        return;
-    }
-    let _ = tokio::fs::write(&path, serde_json::to_vec_pretty(&json!({"mcpServers": servers})).unwrap_or_default()).await;
-    // Nicht als Änderung im Repository zeigen
-    let git = workdir.join(".git");
-    let info = if git.is_dir() {
-        Some(git.join("info"))
-    } else if let Ok(t) = tokio::fs::read_to_string(&git).await {
-        // Worktree: „gitdir: <repo>/.git/worktrees/<name>“ → gemeinsames info/
-        t.trim().strip_prefix("gitdir:").map(|p| {
-            let p = PathBuf::from(p.trim());
-            p.parent().and_then(|x| x.parent()).map(|x| x.join("info")).unwrap_or(p.join("info"))
-        })
-    } else {
-        None
-    };
-    if let Some(info) = info {
-        let exclude = info.join("exclude");
-        let current = tokio::fs::read_to_string(&exclude).await.unwrap_or_default();
-        if !current.lines().any(|l| l.trim() == ".grok/") {
-            let _ = tokio::fs::create_dir_all(&info).await;
-            let _ = tokio::fs::write(&exclude, format!("{current}{}.grok/\n", if current.is_empty() || current.ends_with('\n') { "" } else { "\n" })).await;
-        }
-    }
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn toml_strings() {
-        assert_eq!(super::toml_str("a \"b\"\nc"), "\"a \\\"b\\\"\\nc\"");
+/// `config.toml` von Grok mit den MCP-Servern von luCode (`None` = Datei nicht lesbar).
+fn with_grok_servers(old: &str, forges: &[Forge], extra: &[ExtraMcp], previous: &[String]) -> Option<String> {
+    use toml_edit::{value, Array, DocumentMut, InlineTable, Item, Table};
+    let table = |pairs: &[(String, String)]| -> InlineTable { pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect() };
+    let http = |url: &str, headers: &[(String, String)], timeout: i64| {
+        let mut s = Table::new();
+        s["url"] = value(url);
+        if !headers.is_empty() {
+            s["headers"] = value(table(headers));
+        }
+        s["tool_timeout_sec"] = value(timeout);
+        s
+    };
+    let bearer = |var: &str| [("Authorization".to_string(), format!("Bearer ${{{var}}}"))];
+    let mut doc = old.parse::<DocumentMut>().ok()?;
+    let servers = doc
+        .entry("mcp_servers")
+        .or_insert_with(|| {
+            let mut t = Table::new();
+            t.set_implicit(true);
+            Item::Table(t)
+        })
+        .as_table_mut()?;
+    for name in ["nrzgit", "lugit", "github"].into_iter().chain(previous.iter().map(String::as_str)) {
+        servers.remove(name);
+    }
+    servers.insert("lucode", Item::Table(http("${LUCODE_MCP_URL}", &bearer("LUCODE_MCP_TOKEN"), 3600)));
+    for f in forges {
+        servers.insert(f.name, Item::Table(http(&format!("${{{}}}", f.url_var()), &bearer(&f.token_var()), 600)));
+    }
+    for e in extra {
+        let mut s = match &e.server {
+            ExtraKind::Stdio { command, args, env } => {
+                let mut s = Table::new();
+                s["command"] = value(command);
+                s["args"] = value(args.iter().map(String::as_str).collect::<Array>());
+                if !env.is_empty() {
+                    s["env"] = value(table(env));
+                }
+                s["tool_timeout_sec"] = value(600);
+                s
+            }
+            ExtraKind::Http { url, headers } => http(url, headers, 600),
+        };
+        s["startup_timeout_sec"] = value(60);
+        servers.insert(&e.name, Item::Table(s));
+    }
+    Some(doc.to_string())
+}
+
+/// Bis 1.1.5 lagen die MCP-Server samt Token in `.grok/settings.json` im Arbeitsordner (für das
+/// frühere Grok-CLI). Die Datei von luCode dort wieder entfernen.
+async fn remove_old_grok_settings(workdir: &Path) {
+    let dir = workdir.join(".grok");
+    let path = dir.join("settings.json");
+    if tokio::fs::read_to_string(&path).await.is_ok_and(|t| t.contains("\"lucode\"") && t.contains("\"transport\"")) {
+        let _ = tokio::fs::remove_file(&path).await;
+        // Nur wenn sonst nichts darin liegt
+        let _ = tokio::fs::remove_dir(&dir).await;
     }
 }
 
@@ -2026,5 +2120,42 @@ async fn interrupt_signal(rx: &mut watch::Receiver<u8>, level: u8) {
     if rx.wait_for(|s| *s >= level).await.is_err() {
         // Sender weg: nie auslösen
         std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_strings() {
+        assert_eq!(super::toml_str("a \"b\"\nc"), "\"a \\\"b\\\"\\nc\"");
+    }
+
+    #[test]
+    fn grok_servers_in_the_config() {
+        let extra = |name: &str, server| ExtraMcp { name: name.into(), server };
+        let luma = extra("luma", ExtraKind::Http { url: "https://luma.test/mcp".into(), headers: vec![("X-Key".into(), "a\"b".into())] });
+        let files = extra("files", ExtraKind::Stdio { command: "npx".into(), args: vec!["-y".into(), "srv".into()], env: vec![("A".into(), "1".into())] });
+        let forge = Forge { name: "lugit", url: "https://git.test/mcp".into(), token: "geheim".into() };
+        let own = "# meins\n[models]\ndefault = \"grok-4.6\"\n\n[mcp_servers.eigen]\ncommand = \"x\"\n";
+        let a = with_grok_servers(own, std::slice::from_ref(&forge), &[luma, files], &[]).unwrap();
+        let v: toml_edit::DocumentMut = a.parse().unwrap();
+        let s = &v["mcp_servers"];
+        assert!(a.starts_with("# meins\n[models]\ndefault = \"grok-4.6\"\n"), "{a}");
+        assert_eq!(s["eigen"]["command"].as_str(), Some("x"));
+        assert_eq!(s["lucode"]["url"].as_str(), Some("${LUCODE_MCP_URL}"));
+        assert_eq!(s["lucode"]["headers"]["Authorization"].as_str(), Some("Bearer ${LUCODE_MCP_TOKEN}"));
+        assert_eq!(s["luma"]["headers"]["X-Key"].as_str(), Some("a\"b"));
+        assert_eq!(s["files"]["args"].as_array().map(|a| a.len()), Some(2));
+        // Tokens der Git-Plattformen stehen nicht in der Datei
+        assert!(s["lugit"]["url"].as_str().is_some_and(|u| u.starts_with("${")) && !a.contains("geheim"), "{a}");
+        // Noch einmal dasselbe: unverändert; ohne Server: nur die eigenen verschwinden
+        let b = with_grok_servers(&a, &[], &[], &["luma".into(), "files".into()]).unwrap();
+        let v: toml_edit::DocumentMut = b.parse().unwrap();
+        let names: Vec<&str> = v["mcp_servers"].as_table().unwrap().iter().map(|(k, _)| k).collect();
+        assert_eq!(names, ["eigen", "lucode"]);
+        assert_eq!(with_grok_servers(&b, &[], &[], &[]).unwrap(), b);
+        assert!(with_grok_servers("kaputt = [", &[], &[], &[]).is_none());
     }
 }

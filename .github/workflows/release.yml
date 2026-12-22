@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Version und Release
         id: v
@@ -64,7 +64,7 @@ jobs:
 
       - name: Cache (Cargo-Register, Dioxus-CLI)
         if: steps.v.outputs.build == '1'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -91,7 +91,7 @@ jobs:
 
       - name: Dateien am Lauf
         if: steps.v.outputs.build == '1'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: luCode-${{ steps.v.outputs.version }}-windows
           path: dist-windows/
